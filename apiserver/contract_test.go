@@ -31,6 +31,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gorilla/mux"
 	"gopkg.in/yaml.v3"
@@ -666,8 +667,12 @@ func (c *contract) runPastes() {
 		c.obj(http.MethodGet, "/paste/search", "/paste/search?q=contract", c.admin.token, nil,
 			reflect.TypeOf(params.PasteListResult{}))
 
+		public, language, expires := true, "golang", time.Now().Add(time.Hour)
 		c.obj(http.MethodPut, "/paste/{pasteID}", "/paste/"+p.PasteID, c.admin.token,
-			params.UpdatePasteParams{Public: true}, reflect.TypeOf(params.Paste{}))
+			params.UpdatePasteParams{Public: &public, Language: &language, Expires: &expires}, reflect.TypeOf(params.Paste{}))
+		if s, _ := c.do(http.MethodPut, "/paste/"+p.PasteID, c.admin.token, params.UpdatePasteParams{}); s != http.StatusBadRequest {
+			t.Errorf("PUT empty paste update: got %d, want 400", s)
+		}
 
 		c.obj(http.MethodPost, "/paste/{pasteID}/sharing", "/paste/"+p.PasteID+"/sharing", c.admin.token,
 			params.UserActionRequest{UserID: "contractmember"}, reflect.TypeOf(params.TeamMember{}))

@@ -43,7 +43,9 @@ type Paster interface {
 	// filters apply on top of the text query.
 	Search(ctx context.Context, query string, page int64, results int64, scope string, labels []string, team string) (paste params.PasteListResult, err error)
 	Delete(ctx context.Context, pasteID string) error
-	SetPrivacy(ctx context.Context, pasteID string, public bool) (params.Paste, error)
+	// UpdatePaste applies the fields set in update to a paste the caller
+	// manages. Team pastes cannot be made public.
+	UpdatePaste(ctx context.Context, pasteID string, update params.UpdatePasteParams) (params.Paste, error)
 	// SetLabels replaces the labels attached to a paste. Labels are scoped
 	// to the paste's owner (personal pastes) or team (team pastes), and are
 	// created on first use.

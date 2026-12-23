@@ -51,6 +51,9 @@ export interface PasteCreate {
 
 export interface PasteUpdate {
 	public?: boolean;
+	language?: string;
+	expires?: string;
+	clear_expiration?: boolean;
 }
 
 export type PasteScope = 'all' | 'mine' | 'shared';

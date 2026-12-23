@@ -109,8 +109,9 @@ func TestMutationsDoNotRewriteAssociations(t *testing.T) {
 			_, err := tm.Update(ownerCtx, "team", params.UpdateTeamParams{Name: &name})
 			return err
 		}},
-		{"set privacy", nil, func() error {
-			_, err := p.SetPrivacy(ownerCtx, personal.PasteID, true)
+		{"update paste", nil, func() error {
+			public := true
+			_, err := p.UpdatePaste(ownerCtx, personal.PasteID, params.UpdatePasteParams{Public: &public})
 			return err
 		}},
 		{"share", map[string]bool{"paste_users": true}, func() error {

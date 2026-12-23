@@ -1103,7 +1103,11 @@ func (p *paste) ListShares(ctx context.Context, pasteID string) (params.PasteSha
 	}, nil
 }
 
-func (p *paste) SetPrivacy(ctx context.Context, pasteID string, public bool) (params.Paste, error) {
+// UpdatePaste applies the fields set in update, leaving the others untouched.
+func (p *paste) UpdatePaste(ctx context.Context, pasteID string, update params.UpdatePasteParams) (params.Paste, error) {
+	if err := update.Validate(); err != nil {
+		return params.Paste{}, errors.Wrap(err, "validating update")
+	}
 	user, err := p.getUserFromContext(ctx)
 	if err != nil {
 		return params.Paste{}, errors.Wrap(err, "fetching user")
@@ -1116,16 +1120,30 @@ func (p *paste) SetPrivacy(ctx context.Context, pasteID string, public bool) (pa
 		// Post-load canManage denial: answered with the 404 sentinel.
 		return params.Paste{}, gErrors.ErrNotFound
 	}
-	if pst.TeamID != nil && public {
-		return params.Paste{}, gErrors.NewBadRequestError("team pastes cannot be made public")
+
+	columns := map[string]interface{}{}
+	if update.Public != nil {
+		if pst.TeamID != nil && *update.Public {
+			return params.Paste{}, gErrors.NewBadRequestError("team pastes cannot be made public")
+		}
+		pst.Public = *update.Public
+		columns["public"] = pst.Public
+	}
+	if update.Language != nil {
+		pst.Language = *update.Language
+		columns["language"] = pst.Language
+	}
+	if update.Expires != nil || update.ClearExpiration {
+		// Validate made the two exclusive: Expires is nil when clearing.
+		pst.Expires = update.Expires
+		columns["expires"] = pst.Expires
 	}
 	// A targeted update, not Save: Save would write back every column of the
 	// copy loaded above (undoing a concurrent access-count increment) and
 	// re-insert the preloaded share and label join rows.
-	if err := p.conn.Model(&models.Paste{}).Where("id = ?", pst.ID).Update("public", public).Error; err != nil {
+	if err := p.conn.Model(&models.Paste{}).Where("id = ?", pst.ID).Updates(columns).Error; err != nil {
 		return params.Paste{}, errors.Wrap(err, "saving paste to DB")
 	}
-	pst.Public = public
 	return p.sqlToCommonPaste(pst, false, user.ID), nil
 }
 

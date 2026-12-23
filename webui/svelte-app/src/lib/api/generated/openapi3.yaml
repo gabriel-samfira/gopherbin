@@ -2405,8 +2405,13 @@ components:
       properties:
         public:
           type: boolean
-      required:
-        - public
+        language:
+          type: string
+        expires:
+          type: string
+          format: date-time
+        clear_expiration:
+          type: boolean
     UpdateTeamParams:
       type: object
       properties:

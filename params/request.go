@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	zxcvbn "github.com/nbutton23/zxcvbn-go"
 )
@@ -142,9 +143,38 @@ type NewPasteParams struct {
 	Labels      []PasteLabel      `json:"labels,omitempty"`
 }
 
-// UpdatePasteParams is the payload we can send to update a paste.
+// maxLanguageLength matches the size of the pastes.language column.
+const maxLanguageLength = 64
+
+// UpdatePasteParams holds the mutable attributes of a paste. All fields are
+// optional; only the ones that are set are applied. JSON decoding cannot tell
+// a null expires from a missing one, so removing the expiration date takes an
+// explicit ClearExpiration.
 type UpdatePasteParams struct {
-	Public bool `json:"public"`
+	Public          *bool      `json:"public,omitempty"`
+	Language        *string    `json:"language,omitempty"`
+	Expires         *time.Time `json:"expires,omitempty"`
+	ClearExpiration bool       `json:"clear_expiration,omitempty"`
+}
+
+// Validate rejects empty and contradictory updates, oversized languages and
+// expiration dates that would make the paste unreachable right away.
+func (u UpdatePasteParams) Validate() error {
+	if u == (UpdatePasteParams{}) {
+		return errors.NewBadRequestError("nothing to update")
+	}
+	if u.Language != nil && utf8.RuneCountInString(*u.Language) > maxLanguageLength {
+		return errors.NewBadRequestError("language must be at most %d characters", maxLanguageLength)
+	}
+	if u.Expires != nil {
+		if u.ClearExpiration {
+			return errors.NewBadRequestError("expires and clear_expiration are mutually exclusive")
+		}
+		if !u.Expires.After(time.Now()) {
+			return errors.NewBadRequestError("expiration date must be in the future")
+		}
+	}
+	return nil
 }
 
 // NewTeamParams holds information needed to create a new team.

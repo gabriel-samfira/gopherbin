@@ -260,21 +260,21 @@ func TestTeamPastePrivacyRules(t *testing.T) {
 	}
 
 	// Team pastes cannot be made public.
-	if _, err := f.paster.SetPrivacy(f.ctxSuper, pst.PasteID, true); !isBadRequest(err) {
+	if _, err := f.paster.UpdatePaste(f.ctxSuper, pst.PasteID, setPublic(true)); !isBadRequest(err) {
 		t.Fatalf("make team paste public: want BadRequest, got %v", err)
 	}
 
 	// The paste owner (a member) and the team owner may manage it.
-	if _, err := f.paster.SetPrivacy(f.ctxUser2, pst.PasteID, false); err != nil {
-		t.Fatalf("paste owner SetPrivacy: %v", err)
+	if _, err := f.paster.UpdatePaste(f.ctxUser2, pst.PasteID, setPublic(false)); err != nil {
+		t.Fatalf("paste owner UpdatePaste: %v", err)
 	}
-	if _, err := f.paster.SetPrivacy(f.ctxSuper, pst.PasteID, false); err != nil {
-		t.Fatalf("team owner SetPrivacy: %v", err)
+	if _, err := f.paster.UpdatePaste(f.ctxSuper, pst.PasteID, setPublic(false)); err != nil {
+		t.Fatalf("team owner UpdatePaste: %v", err)
 	}
 	// Outsider: canManage denial after a successful load answers 404,
 	// indistinguishable from a nonexistent paste.
-	if _, err := f.paster.SetPrivacy(f.ctxUser3, pst.PasteID, false); !isNotFound(err) {
-		t.Fatalf("outsider SetPrivacy: want NotFound, got %v", err)
+	if _, err := f.paster.UpdatePaste(f.ctxUser3, pst.PasteID, setPublic(false)); !isNotFound(err) {
+		t.Fatalf("outsider UpdatePaste: want NotFound, got %v", err)
 	}
 	if err := f.paster.Delete(f.ctxUser3, pst.PasteID); !isNotFound(err) {
 		t.Fatalf("outsider Delete: want NotFound, got %v", err)
@@ -286,8 +286,8 @@ func TestTeamPastePrivacyRules(t *testing.T) {
 	if _, err := f.paster.Get(f.ctxUser3, pst.PasteID); err != nil {
 		t.Fatalf("member Get: %v", err)
 	}
-	if _, err := f.paster.SetPrivacy(f.ctxUser3, pst.PasteID, false); !isNotFound(err) {
-		t.Fatalf("non-owner member SetPrivacy: want NotFound, got %v", err)
+	if _, err := f.paster.UpdatePaste(f.ctxUser3, pst.PasteID, setPublic(false)); !isNotFound(err) {
+		t.Fatalf("non-owner member UpdatePaste: want NotFound, got %v", err)
 	}
 	if err := f.paster.Delete(f.ctxUser3, pst.PasteID); !isNotFound(err) {
 		t.Fatalf("non-owner member Delete: want NotFound, got %v", err)
@@ -330,11 +330,11 @@ func TestTransferOwnership(t *testing.T) {
 	}
 	// Old owner can no longer manage the transferred private paste; the
 	// post-load canManage denial answers 404 like a missing paste would.
-	if _, err := f.paster.SetPrivacy(f.ctxSuper, pst.PasteID, true); !isNotFound(err) {
-		t.Errorf("old owner SetPrivacy: want NotFound, got %v", err)
+	if _, err := f.paster.UpdatePaste(f.ctxSuper, pst.PasteID, setPublic(true)); !isNotFound(err) {
+		t.Errorf("old owner UpdatePaste: want NotFound, got %v", err)
 	}
-	if _, err := f.paster.SetPrivacy(f.ctxUser2, pst.PasteID, true); err != nil {
-		t.Errorf("new owner SetPrivacy: %v", err)
+	if _, err := f.paster.UpdatePaste(f.ctxUser2, pst.PasteID, setPublic(true)); err != nil {
+		t.Errorf("new owner UpdatePaste: %v", err)
 	}
 }
 
@@ -464,8 +464,8 @@ func TestMutationEndpointsDoNotConsumeAccess(t *testing.T) {
 	if _, err := f.paster.ListShares(f.ctxSuper, pst.PasteID); err != nil {
 		t.Fatalf("ListShares: %v", err)
 	}
-	if _, err := f.paster.SetPrivacy(f.ctxSuper, pst.PasteID, false); err != nil {
-		t.Fatalf("SetPrivacy: %v", err)
+	if _, err := f.paster.UpdatePaste(f.ctxSuper, pst.PasteID, setPublic(false)); err != nil {
+		t.Fatalf("UpdatePaste: %v", err)
 	}
 	if _, err := f.paster.TransferOwnership(f.ctxSuper, pst.PasteID, "alice"); err != nil {
 		t.Fatalf("TransferOwnership: %v", err)

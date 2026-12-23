@@ -868,7 +868,11 @@ export interface components {
             color?: string;
         };
         UpdatePasteParams: {
-            public: boolean;
+            public?: boolean;
+            language?: string;
+            /** Format: date-time */
+            expires?: string;
+            clear_expiration?: boolean;
         };
         UpdateTeamParams: {
             name?: string;

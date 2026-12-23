@@ -75,6 +75,8 @@ export const extensionToLanguage: Record<string, string> = {
 	log: 'text'
 };
 
+export const languages = [...new Set(Object.values(extensionToLanguage))].sort();
+
 export const fallbackEditorMode = 'text';
 
 // CodeMirror 6 themes (using thememirror package + @codemirror/theme-one-dark)

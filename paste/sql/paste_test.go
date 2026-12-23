@@ -2,8 +2,10 @@ package sql_test
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	adminSQL "gopherbin/admin/sql"
 	"gopherbin/auth"
@@ -59,6 +61,10 @@ func isNotFound(err error) bool {
 }
 
 func pInt(n int) *int { return &n }
+
+func setPublic(public bool) params.UpdatePasteParams {
+	return params.UpdatePasteParams{Public: &public}
+}
 
 // mustCreate is a helper to create a paste and fail the test on error.
 func mustCreate(t *testing.T, paster pasteCommon.Paster, ctx context.Context, title string, public bool, maxAccesses *int) params.Paste {
@@ -570,5 +576,74 @@ func TestListPreviewWithheldForLimitedPastesOfOthers(t *testing.T) {
 	// Listing consumed nothing: the single view is still available.
 	if _, err := paster.Get(bobCtx, limited.PasteID); err != nil {
 		t.Fatalf("sharee Get: %v", err)
+	}
+}
+
+// ── Update ────────────────────────────────────────────────────────────────────
+
+func TestUpdatePaste_AppliesOnlySetFields(t *testing.T) {
+	paster, ctx := newPasterFixture(t)
+	p := mustCreate(t, paster, ctx, "editable", true, pInt(10))
+	language := "golang"
+	// Whole seconds: MySQL stores fewer fractional digits than time.Now has.
+	expires := time.Now().Add(time.Hour).Truncate(time.Second)
+
+	for _, tc := range []struct {
+		name         string
+		update       params.UpdatePasteParams
+		wantPublic   bool
+		wantLanguage string
+		wantExpires  *time.Time
+	}{
+		{"language", params.UpdatePasteParams{Language: &language}, true, language, nil},
+		{"expiration", params.UpdatePasteParams{Expires: &expires}, true, language, &expires},
+		{"visibility", setPublic(false), false, language, &expires},
+		{"clear expiration", params.UpdatePasteParams{ClearExpiration: true}, false, language, nil},
+	} {
+		updated, err := paster.UpdatePaste(ctx, p.PasteID, tc.update)
+		if err != nil {
+			t.Fatalf("%s: UpdatePaste: %v", tc.name, err)
+		}
+		stored, err := paster.Get(ctx, p.PasteID)
+		if err != nil {
+			t.Fatalf("%s: Get: %v", tc.name, err)
+		}
+		for source, got := range map[string]params.Paste{"returned": updated, "stored": stored} {
+			if got.Public != tc.wantPublic || got.Language != tc.wantLanguage {
+				t.Errorf("%s: %s: got public=%v language=%q, want public=%v language=%q",
+					tc.name, source, got.Public, got.Language, tc.wantPublic, tc.wantLanguage)
+			}
+			if (got.Expires == nil) != (tc.wantExpires == nil) ||
+				(got.Expires != nil && !got.Expires.Equal(*tc.wantExpires)) {
+				t.Errorf("%s: %s: got expires=%v, want %v", tc.name, source, got.Expires, tc.wantExpires)
+			}
+		}
+	}
+
+	// Four reads above; updating a paste must not use up a view.
+	got, err := paster.Get(ctx, p.PasteID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.AccessCount != 5 {
+		t.Errorf("AccessCount: got %d, want 5", got.AccessCount)
+	}
+}
+
+func TestUpdatePaste_RejectsInvalidUpdates(t *testing.T) {
+	paster, ctx := newPasterFixture(t)
+	p := mustCreate(t, paster, ctx, "editable", false, nil)
+	longLanguage := strings.Repeat("x", 65)
+	past, future := time.Now().Add(-time.Minute), time.Now().Add(time.Hour)
+
+	for name, update := range map[string]params.UpdatePasteParams{
+		"empty":              {},
+		"language too long":  {Language: &longLanguage},
+		"expires in past":    {Expires: &past},
+		"set and clear date": {Expires: &future, ClearExpiration: true},
+	} {
+		if _, err := paster.UpdatePaste(ctx, p.PasteID, update); !isBadRequest(err) {
+			t.Errorf("%s: want BadRequest, got %v", name, err)
+		}
 	}
 }
