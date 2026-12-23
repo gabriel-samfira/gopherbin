@@ -178,7 +178,7 @@ I confirmed on MySQL that the syntax errors exist in the original code and that 
   - The missing 409s are documented; admin 403s that are never returned were dropped.
   - `security: []` now applies to the public operations, via an `x-public` extension turned into `security: []` by apigen, because go-swagger annotations cannot express it.
   - `POST /paste` now takes a dedicated `NewPasteParams`. It used to take the response model, which marked server-assigned fields as required and `data` as optional.
-- **Reproducible generation.** `make generate` (go-swagger v0.31.0, then apigen, then validate) and `npm run gen:api` (`swagger2openapi@7.0.8`, `openapi-typescript@7.13.0`) reproduce the committed files byte for byte. CI checks they are current and now runs the `webui`-tagged CSP tests.
+- **Reproducible generation.** `make generate` (go-swagger v0.33.1, then apigen, then validate) and `npm run gen:api` (`swagger2openapi@7.0.8`, `openapi-typescript@7.13.0`) reproduce the committed files byte for byte. CI checks they are current and now runs the `webui`-tagged CSP tests.
 - **apigen.** Dead code removed. It now exits non-zero on an unknown alias instead of silently skipping it, and skips unexported fields.
 - **Migration test.** The "FK suspension is restored" test never ran `migrateDB`. It now drives a real success and a real failure (`TestMigrateDBRestoresConnectionState`). Removing the restore makes it fail; before, that made the whole package hang until timeout.
 - **Weaker assertions tightened.**
