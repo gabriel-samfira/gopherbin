@@ -22,6 +22,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -38,6 +39,13 @@ const (
 	// DefaultJWTTTL is the default duration in seconds a JWT token
 	// will be valid.
 	DefaultJWTTTL time.Duration = 24 * time.Hour
+	// MinJWTTTL is the shortest JWT time_to_live accepted in the
+	// configuration. Anything below this is rejected rather than
+	// silently raised to the default.
+	MinJWTTTL time.Duration = 10 * time.Minute
+	// DefaultMaxBodySize is the limit, in bytes, enforced on API
+	// request bodies when max_body_size is unset.
+	DefaultMaxBodySize int64 = 8 * 1024 * 1024 // 8 MiB
 )
 
 // NewConfig returns a new Config
@@ -251,9 +259,15 @@ type JWTAuth struct {
 
 // Validate validates the JWTAuth config
 func (j *JWTAuth) Validate() error {
-	// TODO: Set defaults somewhere else.
-	if j.TimeToLive.Duration() < DefaultJWTTTL {
+	// An unset time_to_live falls back to the default. A configured one
+	// is honored as-is, as long as it is not so short that tokens expire
+	// mid-session (which previously happened silently by bumping short
+	// TTLs up to the default).
+	if j.TimeToLive == "" {
 		j.TimeToLive = timeToLive(DefaultJWTTTL.String())
+	} else if ttl := j.TimeToLive.Duration(); ttl < MinJWTTTL {
+		return fmt.Errorf(
+			"invalid JWT time_to_live %s: must be at least %s", ttl, MinJWTTTL)
 	}
 	if j.Secret == "" {
 		return fmt.Errorf("invalid JWT secret")
@@ -270,6 +284,42 @@ type APIServer struct {
 	JWTAuth     JWTAuth   `toml:"jwt_auth" json:"jwt-auth"`
 	TLSConfig   TLSConfig `toml:"tls" json:"tls"`
 	CORSOrigins []string  `toml:"cors_origins" json:"cors-origins"`
+	// MaxBodySize is the maximum size, in bytes, of a request body
+	// served by the API endpoints. Zero (unset) means
+	// DefaultMaxBodySize.
+	MaxBodySize int64 `toml:"max_body_size" json:"max-body-size"`
+	// TrustedProxies lists the reverse proxies (IP addresses or CIDR
+	// ranges) in front of the server. For requests arriving from one of
+	// them, the client address is taken from X-Forwarded-For; for any
+	// other peer the header is ignored, as clients can set it at will.
+	TrustedProxies []string `toml:"trusted_proxies" json:"trusted-proxies"`
+}
+
+// TrustedProxyNets parses TrustedProxies. A bare IP address stands for
+// itself (a /32 or /128 network).
+func (a *APIServer) TrustedProxyNets() ([]*net.IPNet, error) {
+	nets := make([]*net.IPNet, 0, len(a.TrustedProxies))
+	for _, entry := range a.TrustedProxies {
+		entry = strings.TrimSpace(entry)
+		if strings.Contains(entry, "/") {
+			_, ipNet, err := net.ParseCIDR(entry)
+			if err != nil {
+				return nil, fmt.Errorf("invalid trusted proxy %q: %w", entry, err)
+			}
+			nets = append(nets, ipNet)
+			continue
+		}
+		ip := net.ParseIP(entry)
+		if ip == nil {
+			return nil, fmt.Errorf("invalid trusted proxy %q: not an IP address or CIDR range", entry)
+		}
+		bits := 8 * net.IPv6len
+		if v4 := ip.To4(); v4 != nil {
+			ip, bits = v4, 8*net.IPv4len
+		}
+		nets = append(nets, &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)})
+	}
+	return nets, nil
 }
 
 // Validate validates the API server config
@@ -283,8 +333,17 @@ func (a *APIServer) Validate() error {
 		return fmt.Errorf("invalid port nr %d", a.Port)
 	}
 
+	// Unset (or nonsensically small) body limits fall back to the
+	// default rather than disabling the transport level cap.
+	if a.MaxBodySize <= 0 {
+		a.MaxBodySize = DefaultMaxBodySize
+	}
+
 	if err := a.JWTAuth.Validate(); err != nil {
 		return errors.Wrap(err, "validating jwt config")
+	}
+	if _, err := a.TrustedProxyNets(); err != nil {
+		return err
 	}
 	ip := net.ParseIP(a.Bind)
 	if ip == nil {

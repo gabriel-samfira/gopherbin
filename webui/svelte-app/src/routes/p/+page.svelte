@@ -3,7 +3,9 @@
 	import { page as appPage } from '$app/stores';
 	import { onMount } from 'svelte';
 	import { auth } from '$lib/stores/auth';
-	import { listPastes, searchPastes, deletePaste, updatePaste } from '$lib/api/pastes';
+	import { listPastes, searchPastes, deletePaste, updatePaste, getLabelVocabulary, setPasteLabels } from '$lib/api/pastes';
+	import { listTeams } from '$lib/api/teams';
+	import LabelInput from '$lib/components/ui/LabelInput.svelte';
 	import Button from '$lib/components/ui/Button.svelte';
 	import IconButton from '$lib/components/ui/IconButton.svelte';
 	import Input from '$lib/components/ui/Input.svelte';
@@ -15,8 +17,9 @@
 	import { copyToClipboard } from '$lib/utils/clipboard';
 	import { formatApiError } from '$lib/utils/errors';
 	import { decodeBase64 } from '$lib/utils/base64';
-	import { extensionToLanguage } from '$lib/utils/syntax';
-	import type { Paste } from '$lib/types/paste';
+	import { toast } from '$lib/stores/toast';
+	import { labelColor, labelStyle } from '$lib/utils/labelColor';
+	import type { Paste, PasteScope } from '$lib/types/paste';
 	import {
 		Eye,
 		EyeOff,
@@ -26,11 +29,10 @@
 		Lock,
 		Trash2,
 		Search,
-		X,
-		Pencil
+		Tag,
+		Users,
+		X
 	} from 'lucide-svelte';
-
-	const availableLanguages = Array.from(new Set(Object.values(extensionToLanguage))).sort();
 
 	let pastes: Paste[] = [];
 	let loading = true;
@@ -39,16 +41,67 @@
 	let totalPages = 1;
 	let maxResults = 20;
 	let deletingPaste: Paste | null = null;
-	let editingPaste: Paste | null = null;
-	let editLanguage = '';
-	let editExpires = '';
-	let editPublic = false;
-	let editSaving = false;
-	let editError = '';
-	let sharingPaste: { id: string; name: string } | null = null;
+	let sharingPaste: { id: string; name: string; owner: boolean; team: string } | null = null;
 	let copyTooltip: string | null = null;
 	let searchQuery = '';
 	let isSearching = false;
+	let scope: PasteScope = 'all';
+	let labelFilters: string[] = [];
+	let teamFilter = '';
+	let personalLabels: string[] = [];
+	let vocabTeams: { team: string; labels: string[] }[] = [];
+	let vocabColors: Record<string, string> = {};
+	let editingLabels: Paste | null = null;
+	let editingLabelList: string[] = [];
+	let savingLabels = false;
+	// Team name -> the viewer's role (accepted memberships only).
+	let myTeamRoles: Record<string, string> = {};
+	let listReqSeq = 0;
+
+	$: allSuggestions = [...new Set([...personalLabels, ...vocabTeams.flatMap((t) => t.labels)])];
+	$: teamOptions = Object.keys(myTeamRoles).sort();
+	// A paste only accepts labels from its own scope: the owner's personal
+	// vocabulary, or its team's. Suggesting others would create them there.
+	$: editingSuggestions = editingLabels?.team
+		? vocabTeams.find((t) => t.team === editingLabels?.team)?.labels || []
+		: personalLabels;
+
+	async function loadTeamRoles() {
+		if (!$auth.token) return;
+		try {
+			const res = await listTeams(1, 100, $auth.token);
+			myTeamRoles = Object.fromEntries(
+				(res.teams || [])
+					.filter((t) => t.my_role && t.my_role !== 'pending')
+					.map((t) => [t.name, t.my_role as string])
+			);
+		} catch {
+			// Best-effort: team filter and team-owner actions stay hidden.
+		}
+	}
+
+	async function loadVocabulary() {
+		if (!$auth.token) return;
+		try {
+			const vocab = await getLabelVocabulary($auth.token);
+			personalLabels = vocab.personal || [];
+			vocabTeams = vocab.teams || [];
+			vocabColors = vocab.colors || {};
+		} catch {
+			// Vocabulary is best-effort; filtering still works by typing.
+		}
+	}
+
+	// The JWT 'user' claim holds the numeric user ID
+	function isOwner(paste: Paste): boolean {
+		return !!$auth.username && paste.owner_id === Number($auth.username);
+	}
+
+	// Mirrors the server's canManage: the paste owner, or for team pastes
+	// also the team owner.
+	function canManage(paste: Paste): boolean {
+		return isOwner(paste) || (!!paste.team && myTeamRoles[paste.team] === 'owner');
+	}
 
 	async function loadPastes() {
 		if (!$auth.token) {
@@ -59,28 +112,43 @@
 
 		loading = true;
 		error = '';
+		// Tabs, filters and paging can fire overlapping requests; only the
+		// latest one may update the list.
+		const seq = ++listReqSeq;
 
 		try {
 			let response;
 			if (isSearching && searchQuery.trim()) {
-				response = await searchPastes(searchQuery.trim(), page, maxResults, $auth.token);
+				response = await searchPastes(searchQuery.trim(), page, maxResults, $auth.token, scope, labelFilters, teamFilter);
 			} else {
-				response = await listPastes(page, maxResults, $auth.token);
+				response = await listPastes(page, maxResults, $auth.token, scope, labelFilters, teamFilter);
 			}
+			if (seq !== listReqSeq) return;
 			pastes = response.pastes || [];
 			totalPages = response.total_pages;
 		} catch (err) {
-			error = formatApiError(err);
+			if (seq === listReqSeq) error = formatApiError(err);
 		} finally {
-			loading = false;
+			if (seq === listReqSeq) loading = false;
 		}
 	}
 
-	onMount(loadPastes);
+	onMount(() => {
+		loadPastes();
+		loadVocabulary();
+		loadTeamRoles();
+	});
 
 	function handlePageChange(newPage: number) {
 		if (newPage < 1 || newPage > totalPages) return;
 		page = newPage;
+		loadPastes();
+	}
+
+	function handleScopeChange(newScope: string) {
+		if (scope === newScope) return;
+		scope = newScope as PasteScope;
+		page = 1;
 		loadPastes();
 	}
 
@@ -97,6 +165,39 @@
 		isSearching = false;
 		page = 1;
 		loadPastes();
+	}
+
+	function handleFilterLabelsChange(e: CustomEvent<string[]>) {
+		labelFilters = e.detail;
+		page = 1;
+		loadPastes();
+	}
+
+	function handleTeamFilterChange() {
+		page = 1;
+		loadPastes();
+	}
+
+	function initEditLabels(paste: Paste, event: Event) {
+		event.stopPropagation();
+		editingLabels = paste;
+		editingLabelList = (paste.labels || []).map((l) => l.name);
+	}
+
+	async function confirmEditLabels() {
+		if (!editingLabels || !$auth.token || savingLabels) return;
+		savingLabels = true;
+		try {
+			await setPasteLabels(editingLabels.paste_id, editingLabelList, $auth.token);
+			editingLabels = null;
+			toast.show('Labels updated', 'success');
+			await loadPastes();
+			await loadVocabulary();
+		} catch (err) {
+			error = formatApiError(err);
+		} finally {
+			savingLabels = false;
+		}
 	}
 
 	function handleSearchKeyDown(e: KeyboardEvent) {
@@ -138,52 +239,9 @@
 		}
 	}
 
-	function initEdit(paste: Paste, event: Event) {
-		event.stopPropagation();
-		editingPaste = paste;
-		editLanguage = paste.language || '';
-		editPublic = paste.public;
-		editError = '';
-		if (paste.expires) {
-			// Convert ISO string to value accepted by datetime-local input.
-			const d = new Date(paste.expires);
-			const pad = (n: number) => String(n).padStart(2, '0');
-			editExpires = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-		} else {
-			editExpires = '';
-		}
-	}
-
-	async function saveEdit() {
-		if (!editingPaste || !$auth.token) return;
-		editSaving = true;
-		editError = '';
-		try {
-			const payload: Record<string, unknown> = {
-				public: editPublic,
-				language: editLanguage
-			};
-			const original = editingPaste.expires ?? '';
-			if (!editExpires) {
-				if (original) {
-					payload.clear_expiration = true;
-				}
-			} else {
-				payload.expires = new Date(editExpires).toISOString();
-			}
-			await updatePaste(editingPaste.paste_id, payload, $auth.token);
-			editingPaste = null;
-			await loadPastes();
-		} catch (err) {
-			editError = formatApiError(err);
-		} finally {
-			editSaving = false;
-		}
-	}
-
 	function initShare(paste: Paste, event: Event) {
 		event.stopPropagation();
-		sharingPaste = { id: paste.paste_id, name: paste.name };
+		sharingPaste = { id: paste.paste_id, name: paste.name, owner: canManage(paste), team: paste.team || '' };
 	}
 
 	async function copyPasteUrl(paste: Paste, event: Event) {
@@ -241,6 +299,46 @@
 		</div>
 	</div>
 
+	<!-- Scope tabs -->
+	<div class="flex gap-2">
+		{#each [{ id: 'all', label: 'All' }, { id: 'mine', label: 'Mine' }, { id: 'shared', label: 'Shared with me' }] as tab}
+			<button
+				type="button"
+				on:click={() => handleScopeChange(tab.id)}
+				class="px-3 py-1.5 rounded-md text-sm font-medium transition-colors
+					{scope === tab.id
+					? 'bg-blue-600 text-white'
+					: 'bg-gray-100 dark:bg-gray-700 text-gray-700 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-gray-600'}"
+			>
+				{tab.label}
+			</button>
+		{/each}
+	</div>
+
+	<!-- Label & team filters -->
+	<div class="flex flex-col sm:flex-row gap-3 sm:items-center">
+		<div class="flex-1">
+			<LabelInput
+				labels={labelFilters}
+				suggestions={allSuggestions}
+				colorMap={vocabColors}
+				placeholder="Filter by label — type and press space"
+				on:change={handleFilterLabelsChange}
+			/>
+		</div>
+		<select
+			bind:value={teamFilter}
+			on:change={handleTeamFilterChange}
+			class="px-3 h-10 border rounded-md bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 border-gray-300 dark:border-gray-600 text-sm"
+			title="Filter by team"
+		>
+			<option value="">All teams</option>
+			{#each teamOptions as t}
+				<option value={t}>{t}</option>
+			{/each}
+		</select>
+	</div>
+
 	{#if error}
 		<div class="p-3 bg-red-100 dark:bg-red-900 text-red-700 dark:text-red-200 rounded-md">
 			{error}
@@ -256,6 +354,11 @@
 					No pastes found matching "{searchQuery}"
 				</p>
 				<Button on:click={clearSearch} variant="secondary">Clear search</Button>
+			{:else if scope === 'shared'}
+				<p class="text-gray-600 dark:text-gray-400 mb-4">Nothing has been shared with you yet.</p>
+			{:else if scope === 'mine'}
+				<p class="text-gray-600 dark:text-gray-400 mb-4">You haven't created any pastes yet.</p>
+				<Button on:click={() => goto('/')} variant="primary">Create new paste</Button>
 			{:else}
 				<p class="text-gray-600 dark:text-gray-400 mb-4">You haven't created any pastes yet.</p>
 				<Button on:click={() => goto('/')} variant="primary">Create new paste</Button>
@@ -294,10 +397,10 @@
 						<!-- Left: Title and metadata -->
 						<div class="flex-1 min-w-0">
 							<div class="flex items-center gap-2 flex-wrap">
-								<h3
-									class="text-base font-semibold text-gray-900 dark:text-gray-100 truncate"
-								>
-									{paste.name}
+								<h3 class="text-base font-semibold text-gray-900 dark:text-gray-100 truncate">
+									<button type="button" class="hover:underline text-left" on:click={() => viewPaste(paste)}>
+										{paste.name}
+									</button>
 								</h3>
 								<div class="flex items-center gap-2">
 									{#if paste.public}
@@ -305,13 +408,34 @@
 									{:else}
 										<Lock class="w-4 h-4 text-gray-500 dark:text-gray-400 flex-shrink-0" />
 									{/if}
+									{#if paste.team}
+										<span
+											class="flex items-center gap-1 text-xs text-purple-700 dark:text-purple-300 px-2 py-0.5 bg-purple-100 dark:bg-purple-900 rounded"
+											title="Team paste"
+										>
+											<Users class="w-3 h-3" />
+											{paste.team}
+										</span>
+									{/if}
 									<span class="text-xs text-gray-500 dark:text-gray-400 px-2 py-0.5 bg-gray-100 dark:bg-gray-700 rounded">
 										{paste.language}
 									</span>
+									{#each paste.labels || [] as label}
+										<span
+											class="text-xs px-2 py-0.5 rounded-full {labelColor(label.name, label.color)} {label.scope === 'team' ? 'ring-1 ring-purple-400 dark:ring-purple-500' : ''}"
+															style={labelStyle(label.color)}
+											title={label.scope === 'team' ? `Team label · ${label.team}` : 'Personal label'}
+										>
+											{label.name}
+										</span>
+									{/each}
 								</div>
 							</div>
 							<p class="text-xs text-gray-600 dark:text-gray-400 mt-0.5">
 								{timeAgo(paste.created_at)}
+								{#if paste.owner && !isOwner(paste)}
+									· owned by {paste.owner}
+								{/if}
 							</p>
 						</div>
 
@@ -330,32 +454,39 @@
 								{/if}
 							</div>
 
-							<IconButton title="Edit paste" on:click={(e) => initEdit(paste, e)}>
-								<Pencil class="w-4 h-4" />
-							</IconButton>
+							{#if canManage(paste)}
+								<IconButton title="Edit labels" on:click={(e) => initEditLabels(paste, e)}>
+									<Tag class="w-4 h-4" />
+								</IconButton>
 
-							<IconButton title="Share paste" on:click={(e) => initShare(paste, e)}>
-								<Share2 class="w-4 h-4" />
-							</IconButton>
+								<IconButton
+									title={paste.team ? 'Transfer ownership' : 'Share paste'}
+									on:click={(e) => initShare(paste, e)}
+								>
+									<Share2 class="w-4 h-4" />
+								</IconButton>
 
-							<IconButton
-								title={paste.public ? 'Make private' : 'Make public'}
-								on:click={(e) => togglePrivacy(paste, e)}
-							>
-								{#if paste.public}
-									<EyeOff class="w-4 h-4" />
-								{:else}
-									<Eye class="w-4 h-4" />
+								{#if !paste.team}
+									<IconButton
+										title={paste.public ? 'Make private' : 'Make public'}
+										on:click={(e) => togglePrivacy(paste, e)}
+									>
+										{#if paste.public}
+											<EyeOff class="w-4 h-4" />
+										{:else}
+											<Eye class="w-4 h-4" />
+										{/if}
+									</IconButton>
 								{/if}
-							</IconButton>
 
-							<IconButton
-								title="Delete paste"
-								variant="danger"
-								on:click={(e) => handleDelete(paste, e)}
-							>
-								<Trash2 class="w-4 h-4" />
-							</IconButton>
+								<IconButton
+									title="Delete paste"
+									variant="danger"
+									on:click={(e) => handleDelete(paste, e)}
+								>
+									<Trash2 class="w-4 h-4" />
+								</IconButton>
+							{/if}
 						</div>
 					</div>
 
@@ -369,6 +500,17 @@
 							tabindex="0"
 						>
 							<PastePreview content={decodeBase64(paste.preview)} language={paste.language} />
+						</div>
+					{:else if paste.max_accesses != null}
+						<!-- The server withholds previews of limited-view pastes from non-owners. -->
+						<div
+							class="border-t border-gray-200 dark:border-gray-700 px-3 py-4 text-sm text-gray-500 dark:text-gray-400 cursor-pointer hover:opacity-80 transition-opacity"
+							on:click={() => viewPaste(paste)}
+							on:keydown={(e) => e.key === 'Enter' && viewPaste(paste)}
+							role="button"
+							tabindex="0"
+						>
+							This paste has limited views, so no preview is shown. Opening it uses up one view.
 						</div>
 					{/if}
 				</div>
@@ -402,10 +544,21 @@
 <!-- Delete Modal -->
 <Modal show={!!deletingPaste} onClose={() => (deletingPaste = null)}>
 	<div class="space-y-4">
-		<h2 class="text-xl font-bold text-gray-900 dark:text-gray-100">Confirm Delete</h2>
-		<p class="text-gray-700 dark:text-gray-300">
-			Are you sure you want to delete <strong>{deletingPaste?.name}</strong>?
-		</p>
+		<h2 class="text-xl font-bold text-gray-900 dark:text-gray-100">
+			Delete paste <strong class="text-red-600 dark:text-red-500">{deletingPaste?.name}</strong>?
+		</h2>
+		<div class="p-3 bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-800 rounded-md space-y-2 text-sm text-gray-700 dark:text-gray-300">
+			<p class="font-medium text-gray-900 dark:text-gray-100">Deleting this paste will:</p>
+			<ul class="list-disc list-inside space-y-1 text-gray-600 dark:text-gray-400">
+				<li>permanently remove its content and its share URL, which will stop working immediately;</li>
+				{#if deletingPaste?.team}
+					<li>remove it from team <strong>{deletingPaste.team}</strong>, so all members lose access;</li>
+				{:else}
+					<li>revoke access for every user it was shared with;</li>
+				{/if}
+				<li>this operation cannot be undone.</li>
+			</ul>
+		</div>
 		<div class="flex justify-end gap-2">
 			<Button on:click={() => (deletingPaste = null)} variant="secondary">Cancel</Button>
 			<Button on:click={confirmDelete} variant="danger">Delete</Button>
@@ -413,54 +566,32 @@
 	</div>
 </Modal>
 
-<!-- Edit Modal -->
-<Modal show={!!editingPaste} onClose={() => (editingPaste = null)}>
+<!-- Labels Modal -->
+<Modal show={!!editingLabels} onClose={() => (editingLabels = null)}>
 	<div class="space-y-4">
-		<h2 class="text-xl font-bold text-gray-900 dark:text-gray-100">Edit paste</h2>
-		<p class="text-sm text-gray-600 dark:text-gray-400 truncate">
-			<strong>{editingPaste?.name}</strong>
+		<h2 class="text-xl font-bold text-gray-900 dark:text-gray-100">
+			Labels for <strong>{editingLabels?.name}</strong>
+		</h2>
+		<p class="text-sm text-gray-600 dark:text-gray-400">
+			{#if editingLabels?.team}
+				Team paste: labels are shared vocabulary of <strong>{editingLabels.team}</strong>.
+			{:else}
+				Personal labels are only visible to you.
+			{/if}
+			Press space to add a label.
 		</p>
-
-		{#if editError}
-			<div class="p-2 bg-red-100 dark:bg-red-900 text-red-700 dark:text-red-200 rounded-md text-sm">
-				{editError}
-			</div>
-		{/if}
-
-		<div class="space-y-3">
-			<label class="block">
-				<span class="text-sm text-gray-700 dark:text-gray-300">Language</span>
-				<select
-					bind:value={editLanguage}
-					class="mt-1 w-full px-3 py-2 border rounded-md bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 border-gray-300 dark:border-gray-600 text-sm"
-				>
-					{#each availableLanguages as lang}
-						<option value={lang}>{lang}</option>
-					{/each}
-				</select>
-			</label>
-
-			<label class="block">
-				<span class="text-sm text-gray-700 dark:text-gray-300">Expires</span>
-				<div class="flex gap-2 mt-1">
-					<input
-						type="datetime-local"
-						bind:value={editExpires}
-						class="flex-1 px-3 py-2 border rounded-md bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 border-gray-300 dark:border-gray-600 text-sm"
-					/>
-					<Button type="button" variant="secondary" on:click={() => (editExpires = '')}>Clear</Button>
-				</div>
-			</label>
-
-			<label class="flex items-center gap-2">
-				<input type="checkbox" bind:checked={editPublic} />
-				<span class="text-sm text-gray-700 dark:text-gray-300">Public</span>
-			</label>
-		</div>
-
+		<LabelInput
+			labels={editingLabelList}
+			suggestions={editingSuggestions}
+			colorMap={vocabColors}
+			disabled={savingLabels}
+			on:change={(e) => (editingLabelList = e.detail)}
+		/>
 		<div class="flex justify-end gap-2">
-			<Button on:click={() => (editingPaste = null)} variant="secondary" disabled={editSaving}>Cancel</Button>
-			<Button on:click={saveEdit} variant="primary" disabled={editSaving}>Save</Button>
+			<Button on:click={() => (editingLabels = null)} variant="secondary">Cancel</Button>
+			<Button on:click={confirmEditLabels} disabled={savingLabels}>
+				{savingLabels ? 'Saving...' : 'Save labels'}
+			</Button>
 		</div>
 	</div>
 </Modal>
@@ -470,7 +601,12 @@
 	<SharePasteModal
 		pasteId={sharingPaste.id}
 		pasteName={sharingPaste.name}
+		isOwner={sharingPaste.owner}
+		team={sharingPaste.team}
 		token={$auth.token}
-		onClose={() => (sharingPaste = null)}
+		onClose={() => {
+			sharingPaste = null;
+			loadPastes();
+		}}
 	/>
 {/if}

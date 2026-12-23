@@ -18,6 +18,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"regexp"
+	"strings"
 	"unicode"
 
 	"gopherbin/config"
@@ -53,6 +54,22 @@ func IsAlphanumeric(s string) bool {
 	return true
 }
 
+// LikeEscape is the SQL fragment to append to every LIKE whose pattern was
+// built with EscapeLike. A backslash would be the natural choice, but MySQL
+// treats it as an escape inside string literals ('\' is an unterminated
+// literal there), so a character that is inert in both SQLite and MySQL
+// literals is used instead.
+const LikeEscape = "ESCAPE '!'"
+
+var likeEscaper = strings.NewReplacer(`!`, `!!`, `%`, `!%`, `_`, `!_`)
+
+// EscapeLike escapes the LIKE wildcards (and the escape character itself) so
+// user input is matched literally instead of acting as a pattern. Pair it
+// with LikeEscape on every LIKE the result is bound to.
+func EscapeLike(s string) string {
+	return likeEscaper.Replace(s)
+}
+
 // NewDBConn returns a new gorm db connection, given the config
 func NewDBConn(dbCfg config.Database) (conn *gorm.DB, err error) {
 	dbType, connURI, err := dbCfg.GormParams()
@@ -75,9 +92,15 @@ func NewDBConn(dbCfg config.Database) (conn *gorm.DB, err error) {
 	return conn, nil
 }
 
-// PaswsordToBcrypt returns a bcrypt hash of the specified password using the default cost
+// bcryptCost is the work factor for password hashing. 12 (~250ms on current
+// hardware) keeps online brute force expensive; hashes created at lower costs
+// keep verifying because the cost is embedded in the hash.
+const bcryptCost = 12
+
+// PaswsordToBcrypt returns a bcrypt hash of the specified password using
+// bcryptCost.
 func PaswsordToBcrypt(password string) (string, error) {
-	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(password), bcryptCost)
 	if err != nil {
 		// TODO: make this a fatal error, that should return a 500 error to user
 		return "", fmt.Errorf("failed to hash password")

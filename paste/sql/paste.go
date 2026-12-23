@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"gopherbin/auth"
@@ -58,20 +59,59 @@ func NewPaster(dbCfg config.Database) (common.Paster, error) {
 type paste struct {
 	conn      *gorm.DB
 	dbBackend config.DBBackendType
-	teamMgr   common.TeamManager
+	teamMgr   *teamManager
+}
+
+// suspendSQLiteForeignKeys disables foreign key enforcement on the SQLite
+// connection pool and returns a function which re-enables it. The pool is
+// pinned to a single connection so the PRAGMA (which is per-connection)
+// applies to every statement issued while the migration runs.
+func suspendSQLiteForeignKeys(conn *gorm.DB) (func(), error) {
+	sqlDB, err := conn.DB()
+	if err != nil {
+		return nil, err
+	}
+	prev := sqlDB.Stats().MaxOpenConnections
+	sqlDB.SetMaxOpenConns(1)
+	if err := conn.Exec("PRAGMA foreign_keys = OFF").Error; err != nil {
+		sqlDB.SetMaxOpenConns(prev)
+		return nil, err
+	}
+	return func() {
+		if err := conn.Exec("PRAGMA foreign_keys = ON").Error; err != nil {
+			fmt.Printf("warning: could not re-enable SQLite foreign keys: %v\n", err)
+		}
+		sqlDB.SetMaxOpenConns(prev)
+	}, nil
 }
 
 func (p *paste) migrateDB() error {
+	// The SQLite driver adds new foreign key constraints by rebuilding tables
+	// with DROP + recreate. With enforcement enabled on the DSN
+	// (_foreign_keys=ON), the DROP cascades into dependent rows (pastes and
+	// team_users reference teams with ON DELETE CASCADE), silently destroying
+	// data during startup migration. Suspend FK enforcement for the migration.
+	if p.conn.Dialector.Name() == "sqlite" {
+		restore, err := suspendSQLiteForeignKeys(p.conn)
+		if err != nil {
+			return errors.Wrap(err, "suspending foreign keys for migration")
+		}
+		defer restore()
+	}
+
 	if err := p.conn.AutoMigrate(
 		&models.Users{},
 		&models.Paste{},
 		&models.Teams{},
+		&models.TeamUser{},
+		&models.Label{},
 		&models.JWTBacklist{},
 	); err != nil {
 		return err
 	}
 
-	// Setup full-text search based on database backend
+	// SQLite searches through an FTS5 index. MySQL searches with LIKE: it
+	// cannot index the longblob data column for FULLTEXT (see Search).
 	switch p.dbBackend {
 	case config.SQLiteBackend:
 		// Create FTS5 virtual table for SQLite full-text search
@@ -144,33 +184,6 @@ func (p *paste) migrateDB() error {
 				}
 			}
 		}
-
-	case config.MySQLBackend:
-		// Create FULLTEXT indexes for MySQL
-		// Check if indexes already exist
-		var indexCount int64
-		if err := p.conn.Raw(`
-			SELECT COUNT(*)
-			FROM information_schema.STATISTICS
-			WHERE table_schema = DATABASE()
-			AND table_name = 'pastes'
-			AND index_name = 'idx_pastes_fulltext'
-		`).Scan(&indexCount).Error; err != nil {
-			return errors.Wrap(err, "checking for MySQL FULLTEXT index existence")
-		}
-
-		if indexCount == 0 {
-			// Create FULLTEXT index on name and data columns
-			// Note: This may take time on large tables
-			if err := p.conn.Exec(`
-				ALTER TABLE pastes
-				ADD FULLTEXT INDEX idx_pastes_fulltext (name, data)
-			`).Error; err != nil {
-				// Log warning but don't fail - LIKE search will still work
-				// FULLTEXT requires InnoDB in MySQL 5.6+ or MyISAM
-				fmt.Printf("Warning: Failed to create FULLTEXT index (will use LIKE search): %v\n", err)
-			}
-		}
 	}
 
 	return nil
@@ -191,7 +204,7 @@ func (p *paste) getUserFromContext(ctx context.Context) (models.Users, error) {
 func (p *paste) getUser(userID uint) (models.Users, error) {
 	// TODO: abstract this into a common interface
 	var tmpUser models.Users
-	q := p.conn.Preload("MemberOf").Where("id = ?", userID).First(&tmpUser)
+	q := p.conn.Where("id = ?", userID).First(&tmpUser)
 	if q.Error != nil {
 		if errors.Is(q.Error, gorm.ErrRecordNotFound) {
 			return models.Users{}, gErrors.ErrNotFound
@@ -209,7 +222,7 @@ func (p *paste) getUserByUsernameOrEmail(userID string) (models.Users, error) {
 		queryString = "email = ?"
 	}
 
-	q := p.conn.Preload("MemberOf").Where(queryString, userID).First(&tmpUser)
+	q := p.conn.Where(queryString, userID).First(&tmpUser)
 	if q.Error != nil {
 		if errors.Is(q.Error, gorm.ErrRecordNotFound) {
 			return models.Users{}, gErrors.ErrNotFound
@@ -219,24 +232,90 @@ func (p *paste) getUserByUsernameOrEmail(userID string) (models.Users, error) {
 	return tmpUser, nil
 }
 
-// incrementAndMaybeDestroy increments the access counter and, if the paste has
-// reached its access limit, hard-deletes it. Must be called inside a transaction.
-func (p *paste) incrementAndMaybeDestroy(tx *gorm.DB, pst *models.Paste) error {
-	if err := tx.Model(pst).UpdateColumn(
-		"access_count", gorm.Expr("access_count + 1"),
-	).Error; err != nil {
-		return errors.Wrap(err, "incrementing access count")
+// consumeAccess atomically consumes one of the paste's remaining accesses.
+// The read-modify-write it replaces was unprotected in practice: the sqlite
+// driver drops SELECT ... FOR UPDATE (vendor gorm.io/driver/sqlite, "FOR"
+// clause builder), so concurrent viewers could interleave and over-serve a
+// access-limited paste. The counter is bumped with a single conditional
+// UPDATE whose predicate the database evaluates against the current row,
+// which is race-free on both sqlite and MySQL.
+//
+// The UPDATE stays the FIRST statement of its transaction: on SQLite (WAL)
+// a write that upgrades a transaction already holding a read snapshot can
+// abort immediately with SQLITE_BUSY instead of waiting, so starting the
+// transaction with the write keeps that window as small as SQLite allows.
+// The remaining aborts are transient by nature and are retried by the
+// caller via transactionRetryingOnBusy.
+//
+// A budget of less than 1 behaves as exactly one remaining view: the legacy
+// path incremented unconditionally and destroyed when count >= max, so a
+// paste created with max_accesses <= 0 still served its content once before
+// destruction; the CASE preserves that observable behavior.
+//
+// It returns true when a slot was taken, and false when the UPDATE matched
+// nothing: either the paste has no access budget (or no longer exists),
+// which the caller's follow-up read resolves, or a concurrent viewer just
+// exhausted the budget. Must be called inside a transaction.
+func (p *paste) consumeAccess(tx *gorm.DB, pasteID string) (bool, error) {
+	res := tx.Model(&models.Paste{}).
+		Where("paste_id = ? AND max_accesses IS NOT NULL AND access_count < CASE WHEN max_accesses < 1 THEN 1 ELSE max_accesses END", pasteID).
+		UpdateColumn("access_count", gorm.Expr("access_count + 1"))
+	if res.Error != nil {
+		return false, errors.Wrap(res.Error, "consuming access")
 	}
-	pst.AccessCount++
-	if pst.AccessCount >= *pst.MaxAccesses {
-		if err := tx.Unscoped().Delete(pst).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-			return errors.Wrap(err, "deleting exhausted paste")
+	return res.RowsAffected == 1, nil
+}
+
+// isTransientLockError reports the SQLite driver messages that signal
+// transient write contention (SQLITE_BUSY, including the BUSY_SNAPSHOT
+// variant returned without consulting the busy timeout, and SQLITE_LOCKED).
+// Message matching is used because the sqlite driver is only an indirect
+// dependency; MySQL never produces these strings, so retrying on them is
+// inert there.
+func isTransientLockError(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "database is locked") ||
+		strings.Contains(msg, "database table is locked")
+}
+
+// transactionRetryingOnBusy runs fn inside a database transaction, retrying
+// the whole unit of work a bounded number of times when SQLite aborts it
+// with transient lock contention. The retry is safe for the access-counter
+// transaction: an attempt that failed before committing consumed nothing,
+// and the next attempt re-evaluates the conditional UPDATE against the
+// freshly committed state, so no sequence of attempts can ever serve more
+// viewers than the budget allows.
+func (p *paste) transactionRetryingOnBusy(fn func(tx *gorm.DB) error) error {
+	const maxAttempts = 24
+	var err error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		err = p.conn.Transaction(fn)
+		if err == nil || !isTransientLockError(err) {
+			return err
 		}
+		// Linear backoff; the contending transactions are single-statement
+		// writes that drain in microseconds, so this stays far below a
+		// second even with a long queue of viewers.
+		time.Sleep(time.Duration(attempt+1) * 500 * time.Microsecond)
+	}
+	return errors.Wrap(err, "after retrying on lock contention")
+}
+
+// destroyExhaustedPaste hard-deletes a paste whose access budget is spent.
+// The viewer whose access exhausted the budget is served from the copy
+// loaded before the delete, matching the pre-existing destroy-at-limit
+// behavior. Must be called inside a transaction.
+func (p *paste) destroyExhaustedPaste(tx *gorm.DB, pst *models.Paste) error {
+	if err := tx.Unscoped().Delete(pst).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return errors.Wrap(err, "deleting exhausted paste")
 	}
 	return nil
 }
 
-func (p *paste) sqlToCommonPaste(modelPaste models.Paste, withPreview bool) params.Paste {
+// sqlToCommonPaste renders a paste for a viewer. viewerID 0 means anonymous:
+// personal labels are then omitted, and they are also hidden from anyone who is
+// not the paste owner.
+func (p *paste) sqlToCommonPaste(modelPaste models.Paste, withPreview bool, viewerID uint) params.Paste {
 	metadata := make(map[string]string)
 	if modelPaste.Metadata != nil {
 		err := json.Unmarshal(modelPaste.Metadata, &metadata)
@@ -257,10 +336,25 @@ func (p *paste) sqlToCommonPaste(modelPaste models.Paste, withPreview bool) para
 		MaxAccesses: modelPaste.MaxAccesses,
 		AccessCount: modelPaste.AccessCount,
 		CreatedBy:   modelPaste.Owner.FullName,
+		Owner:       modelPaste.Owner.Username,
+		OwnerID:     modelPaste.OwnerID,
+		Team:        modelPaste.Team.Name,
 		Metadata:    metadata,
 	}
+	for _, label := range modelPaste.Labels {
+		if label.TeamID != nil {
+			paste.Labels = append(paste.Labels, params.PasteLabel{Name: label.Name, Color: label.Color, Scope: "team", Team: modelPaste.Team.Name})
+		} else if viewerID != 0 && viewerID == modelPaste.OwnerID {
+			paste.Labels = append(paste.Labels, params.PasteLabel{Name: label.Name, Color: label.Color, Scope: "personal"})
+		}
+	}
 	if withPreview {
-		paste.Preview = modelPaste.Data
+		// A preview is content served without consuming an access, so
+		// access-limited pastes only preview for their owner; for short
+		// pastes the preview is the whole content.
+		if modelPaste.MaxAccesses == nil || (viewerID != 0 && viewerID == modelPaste.OwnerID) {
+			paste.Preview = modelPaste.Data
+		}
 	} else {
 		paste.Data = modelPaste.Data
 	}
@@ -273,7 +367,8 @@ func (p *paste) Create(
 	expires *time.Time,
 	isPublic bool, team string,
 	metadata map[string]string,
-	maxAccesses *int) (paste params.Paste, err error) {
+	maxAccesses *int,
+	labels []string) (paste params.Paste, err error) {
 
 	pasteID, err := util.GetRandomString(24)
 	if err != nil {
@@ -285,9 +380,24 @@ func (p *paste) Create(
 		return params.Paste{}, errors.Wrap(err, "fetching user")
 	}
 	if len(data) == 0 || len(title) == 0 {
-		// TODO: create some custom error types
-		fmt.Printf("data --> %v --> title: %v\n", data, title)
 		return params.Paste{}, gErrors.ErrBadRequest
+	}
+
+	var teamModel models.Teams
+	var teamID *uint
+	if team != "" {
+		teamModel, err = p.teamMgr.get(team)
+		if err != nil {
+			return params.Paste{}, errors.Wrap(err, "fetching team")
+		}
+		if !p.teamMgr.canShareToTeam(teamModel, user) {
+			// The team row was loaded successfully: a 401 here would let any
+			// logged-in user enumerate team names through paste creation.
+			return params.Paste{}, errors.Wrap(gErrors.ErrNotFound, "creating paste for foreign team")
+		}
+		teamID = &teamModel.ID
+		// Team pastes are never public: access is governed by team membership.
+		isPublic = false
 	}
 
 	var encodedMetadata []byte
@@ -298,9 +408,11 @@ func (p *paste) Create(
 		}
 	}
 
+	// Only the foreign keys are set: assigning the Owner/Team structs would
+	// make GORM upsert them, together with whatever associations they carry.
 	newPaste := models.Paste{
 		PasteID:     pasteID,
-		Owner:       user,
+		OwnerID:     user.ID,
 		CreatedAt:   time.Now(),
 		Data:        data,
 		Expires:     expires,
@@ -310,27 +422,57 @@ func (p *paste) Create(
 		Description: description,
 		Metadata:    encodedMetadata,
 		MaxAccesses: maxAccesses,
+		TeamID:      teamID,
 	}
-	q := p.conn.Create(&newPaste)
-	if q.Error != nil {
-		return params.Paste{}, errors.Wrap(q.Error, "creating paste")
+	cleanLabels, err := dedupeLabels(labels)
+	if err != nil {
+		return params.Paste{}, errors.Wrap(err, "validating labels")
 	}
-	return p.sqlToCommonPaste(newPaste, false), nil
+
+	err = p.conn.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&newPaste).Error; err != nil {
+			return errors.Wrap(err, "creating paste")
+		}
+		if len(cleanLabels) == 0 {
+			return nil
+		}
+		labelOwnerID, labelTeamID := user.ID, uint(0)
+		if teamID != nil {
+			labelOwnerID, labelTeamID = 0, *teamID
+		}
+		resolved, err := resolveOrCreateLabels(tx, cleanLabels, labelOwnerID, labelTeamID)
+		if err != nil {
+			return err
+		}
+		if err := tx.Model(&newPaste).Association("Labels").Replace(resolved); err != nil {
+			return errors.Wrap(err, "attaching labels")
+		}
+		return nil
+	})
+	if err != nil {
+		return params.Paste{}, err
+	}
+	newPaste.Owner = user
+	newPaste.Team = teamModel
+	return p.sqlToCommonPaste(newPaste, false, user.ID), nil
 }
 
+// canAccess reports whether the user may read the paste. Team pastes are
+// governed by team membership alone: the team owner and accepted members
+// (not pending invitees) may read them, and authorship does not outlive
+// membership, so a member who leaves or is removed loses access to the team
+// pastes they created. The paste's Team must be loaded.
 func (p *paste) canAccess(paste models.Paste, user models.Users) bool {
 	if paste.Public {
 		return true
 	}
 
-	// The user is the owner of the team
-	if paste.Owner.ID == user.ID {
-		return true
+	if paste.TeamID != nil {
+		return paste.Team.OwnerID == user.ID || p.teamMgr.isActiveMember(*paste.TeamID, user.ID)
 	}
 
-	// This paste belongs to a team, and the user
-	// is the owner of the team.
-	if paste.Team.OwnerID == user.ID {
+	// The user is the owner of the paste
+	if paste.OwnerID == user.ID {
 		return true
 	}
 
@@ -341,22 +483,89 @@ func (p *paste) canAccess(paste models.Paste, user models.Users) bool {
 		}
 	}
 
-	// Check if the paste belongs to a team that the user
-	// is a member of.
-	for _, team := range user.MemberOf {
-		if team.ID == paste.Team.ID {
+	return false
+}
+
+// canManage returns true if the user may mutate (delete, change privacy of,
+// transfer, label) the paste: the owner of a personal paste; for team pastes
+// the team owner, or the paste owner while still an accepted team member.
+// The paste's Team must be loaded.
+func (p *paste) canManage(paste models.Paste, user models.Users) bool {
+	if paste.TeamID != nil {
+		if paste.Team.OwnerID == user.ID {
 			return true
 		}
+		return paste.OwnerID == user.ID && p.teamMgr.isActiveMember(*paste.TeamID, user.ID)
 	}
+	return paste.OwnerID == user.ID
+}
 
-	return false
+// loadPaste fetches a paste by pasteID with all relations needed for
+// authorization decisions. Unlike getPaste it does not increment the access
+// counter, so it can be used by mutation endpoints without side effects.
+func (p *paste) loadPaste(pasteID string) (models.Paste, error) {
+	var tmpPaste models.Paste
+	q := p.conn.Preload("Owner").Preload("Users").Preload("Team").Preload("Team.Owner").Preload("Labels").
+		Where("paste_id = ? and (expires is NULL or expires >= ?)", pasteID, time.Now()).First(&tmpPaste)
+	if q.Error != nil {
+		if errors.Is(q.Error, gorm.ErrRecordNotFound) {
+			return models.Paste{}, gErrors.ErrNotFound
+		}
+		return models.Paste{}, errors.Wrap(q.Error, "fetching paste from database")
+	}
+	return tmpPaste, nil
+}
+
+// PeekMaxAccesses returns the access budget configured for a paste without
+// consuming one. A nil result means the paste has no max_accesses limit.
+// Only pastes the caller could read are reported: public pastes when
+// publicOnly is set (the anonymous route), otherwise pastes the user in ctx
+// may access. Anything else is ErrNotFound, so the budget gate never tells
+// an inaccessible paste apart from a missing one. It never touches the
+// access counter.
+func (p *paste) PeekMaxAccesses(ctx context.Context, pasteID string, publicOnly bool) (*int, error) {
+	if publicOnly {
+		var row models.Paste
+		q := p.conn.Select("max_accesses").
+			Where("paste_id = ? and (expires is NULL or expires >= ?) and public = ?", pasteID, time.Now(), true).
+			First(&row)
+		if q.Error != nil {
+			if errors.Is(q.Error, gorm.ErrRecordNotFound) {
+				return nil, gErrors.ErrNotFound
+			}
+			return nil, errors.Wrap(q.Error, "peeking paste access budget")
+		}
+		return row.MaxAccesses, nil
+	}
+	user, err := p.getUserFromContext(ctx)
+	if err != nil {
+		return nil, errors.Wrap(err, "fetching user")
+	}
+	pst, err := p.loadPaste(pasteID)
+	if err != nil {
+		return nil, errors.Wrap(err, "peeking paste access budget")
+	}
+	if !p.canAccess(pst, user) {
+		return nil, gErrors.ErrNotFound
+	}
+	return pst.MaxAccesses, nil
 }
 
 func (p *paste) GetPublicPaste(ctx context.Context, pasteID string) (params.Paste, error) {
 	var tmpPaste models.Paste
-	err := p.conn.Transaction(func(tx *gorm.DB) error {
+	err := p.transactionRetryingOnBusy(func(tx *gorm.DB) error {
+		tmpPaste = models.Paste{}
 		now := time.Now()
-		q := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where(
+		// The conditional counter UPDATE runs first (see consumeAccess for
+		// why the order matters); the plain read afterwards sees our own
+		// increment. It needs no FOR UPDATE lock: the serve decision is
+		// made by the UPDATE predicate, not by row locking, and the sqlite
+		// driver would drop the lock clause anyway.
+		consumed, err := p.consumeAccess(tx, pasteID)
+		if err != nil {
+			return err
+		}
+		q := tx.Preload("Labels").Preload("Team").Where(
 			"paste_id = ? and (expires is NULL or expires >= ?) and public = ?", pasteID, now, true).First(&tmpPaste)
 		if q.Error != nil {
 			if errors.Is(q.Error, gorm.ErrRecordNotFound) {
@@ -365,21 +574,35 @@ func (p *paste) GetPublicPaste(ctx context.Context, pasteID string) (params.Past
 			return errors.Wrap(q.Error, "fetching paste from database")
 		}
 		if tmpPaste.MaxAccesses != nil {
-			return p.incrementAndMaybeDestroy(tx, &tmpPaste)
+			if !consumed {
+				// The paste has a budget but the UPDATE took no slot: a
+				// concurrent viewer just exhausted it. Serve nothing,
+				// exactly as if the destroyed row had already vanished.
+				return gErrors.ErrNotFound
+			}
+			if tmpPaste.AccessCount >= *tmpPaste.MaxAccesses {
+				return p.destroyExhaustedPaste(tx, &tmpPaste)
+			}
 		}
 		return nil
 	})
 	if err != nil {
 		return params.Paste{}, err
 	}
-	return p.sqlToCommonPaste(tmpPaste, false), nil
+	return p.sqlToCommonPaste(tmpPaste, false, 0), nil
 }
 
 func (p *paste) getPaste(pasteID string, user models.Users) (models.Paste, error) {
 	var tmpPaste models.Paste
-	err := p.conn.Transaction(func(tx *gorm.DB) error {
+	err := p.transactionRetryingOnBusy(func(tx *gorm.DB) error {
+		tmpPaste = models.Paste{}
 		now := time.Now()
-		q := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Preload("Users").Preload("Owner").Where(
+		// Counter UPDATE first; see GetPublicPaste for the rationale.
+		consumed, err := p.consumeAccess(tx, pasteID)
+		if err != nil {
+			return err
+		}
+		q := tx.Preload("Users").Preload("Owner").Preload("Team").Preload("Labels").Where(
 			"paste_id = ? and (expires is NULL or expires >= ?)", pasteID, now).First(&tmpPaste)
 		if q.Error != nil {
 			if errors.Is(q.Error, gorm.ErrRecordNotFound) {
@@ -388,10 +611,18 @@ func (p *paste) getPaste(pasteID string, user models.Users) (models.Paste, error
 			return errors.Wrap(q.Error, "fetching paste from database")
 		}
 		if canAccess := p.canAccess(tmpPaste, user); !canAccess {
+			// Rolling the transaction back also undoes the increment above,
+			// so an inaccessible paste never consumes an access, as before.
 			return gErrors.ErrNotFound
 		}
 		if tmpPaste.MaxAccesses != nil {
-			return p.incrementAndMaybeDestroy(tx, &tmpPaste)
+			if !consumed {
+				// Budget exhausted by a concurrent viewer: gone.
+				return gErrors.ErrNotFound
+			}
+			if tmpPaste.AccessCount >= *tmpPaste.MaxAccesses {
+				return p.destroyExhaustedPaste(tx, &tmpPaste)
+			}
 		}
 		return nil
 	})
@@ -414,14 +645,152 @@ func (p *paste) get(ctx context.Context, pasteID string) (models.Paste, error) {
 }
 
 func (p *paste) Get(ctx context.Context, pasteID string) (paste params.Paste, err error) {
-	pst, err := p.get(ctx, pasteID)
+	user, err := p.getUserFromContext(ctx)
+	if err != nil {
+		return params.Paste{}, errors.Wrap(err, "fetching user from DB")
+	}
+	pst, err := p.getPaste(pasteID, user)
 	if err != nil {
 		return params.Paste{}, errors.Wrap(err, "fetching paste")
 	}
-	return p.sqlToCommonPaste(pst, false), nil
+	return p.sqlToCommonPaste(pst, false, user.ID), nil
 }
 
-func (p *paste) Search(ctx context.Context, query string, page int64, results int64) (params.PasteListResult, error) {
+// scopeClause returns a SQL condition (and its bind values) limiting results
+// to the pastes visible to the given user, according to the requested scope:
+//   - ScopeMine:   pastes the user owns (team pastes only while the user can
+//     still see the team, mirroring canAccess)
+//   - ScopeShared: pastes of others shared with the user directly, or visible
+//     through a team the user is an accepted member or owner of
+//   - ScopeAll:    the union of the above
+func (p *paste) scopeClause(user models.Users, scope string) (string, []interface{}) {
+	const teamVisible = `(team_id IS NOT NULL AND (team_id IN (SELECT teams_id FROM team_users WHERE team_users.users_id = ? AND team_users.status = 'active') OR team_id IN (SELECT id FROM teams WHERE teams.owner_id = ?)))`
+	const sharedDirect = `(team_id IS NULL AND EXISTS (SELECT 1 FROM paste_users WHERE paste_users.paste_id = pastes.id AND paste_users.users_id = ?))`
+
+	switch scope {
+	case common.ScopeMine:
+		return "(owner_id = ? AND (team_id IS NULL OR " + teamVisible + "))",
+			[]interface{}{user.ID, user.ID, user.ID}
+	case common.ScopeShared:
+		return "(owner_id != ? AND (" + sharedDirect + " OR " + teamVisible + "))",
+			[]interface{}{user.ID, user.ID, user.ID, user.ID}
+	default: // ScopeAll
+		return "((owner_id = ? AND team_id IS NULL) OR " + sharedDirect + " OR " + teamVisible + ")",
+			[]interface{}{user.ID, user.ID, user.ID, user.ID}
+	}
+}
+
+// viewerTeamIDs returns the IDs of teams whose labels the viewer may use or
+// see: teams they actively belong to, plus teams they own.
+func (p *paste) viewerTeamIDs(user models.Users) []uint {
+	var ids []uint
+	p.conn.Model(&models.TeamUser{}).
+		Where("users_id = ? AND status = ?", user.ID, models.TeamMembershipActive).
+		Pluck("teams_id", &ids)
+	var owned []uint
+	p.conn.Model(&models.Teams{}).Where("owner_id = ?", user.ID).Pluck("id", &owned)
+	return append(ids, owned...)
+}
+
+// labelFilter builds AND-joined EXISTS conditions: every requested label name
+// must be attached to the paste, either as the viewer's own personal label or
+// as a label of one of the viewer's teams. Same-named labels belonging to
+// foreign teams are not matched.
+func (p *paste) labelFilter(user models.Users, names []string) (string, []interface{}) {
+	if len(names) == 0 {
+		return "", nil
+	}
+	teamIDs := p.viewerTeamIDs(user)
+	conds := make([]string, 0, len(names))
+	args := make([]interface{}, 0, len(names)*(1+len(teamIDs)))
+	for _, name := range names {
+		if len(teamIDs) > 0 {
+			placeholders := strings.Repeat("?, ", len(teamIDs)-1) + "?"
+			conds = append(conds, `(EXISTS (SELECT 1 FROM paste_labels pl JOIN labels l ON l.id = pl.label_id
+				WHERE pl.paste_id = pastes.id AND l.name = ? AND ((l.team_id IS NULL AND l.owner_user_id = ?) OR l.team_id IN (`+placeholders+`))))`)
+			args = append(args, name, user.ID)
+			for _, id := range teamIDs {
+				args = append(args, id)
+			}
+		} else {
+			conds = append(conds, `(EXISTS (SELECT 1 FROM paste_labels pl JOIN labels l ON l.id = pl.label_id
+				WHERE pl.paste_id = pastes.id AND l.name = ? AND l.team_id IS NULL AND l.owner_user_id = ?))`)
+			args = append(args, name, user.ID)
+		}
+	}
+	return strings.Join(conds, " AND "), args
+}
+
+// teamFilter limits results to pastes of one named team. The scope clause
+// still applies, so teams the viewer cannot see simply match nothing.
+func (p *paste) teamFilter(team string) (string, []interface{}) {
+	if team == "" {
+		return "", nil
+	}
+	return "(team_id IN (SELECT id FROM teams WHERE name = ?))", []interface{}{team}
+}
+
+// mergeConds joins optional WHERE fragments with AND.
+func mergeConds(parts ...string) string {
+	kept := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part != "" {
+			kept = append(kept, "("+part+")")
+		}
+	}
+	return strings.Join(kept, " AND ")
+}
+
+// searchSyntax maps the characters that carry query syntax in SQLite FTS5
+// (phrases, prefixes, column filters, negation, grouping) to separators.
+var searchSyntax = strings.NewReplacer(
+	`"`, ` `, `*`, ` `, `(`, ` `, `)`, ` `, `:`, ` `, `^`, ` `, `-`, ` `, `{`, ` `, `}`, ` `, `+`, ` `)
+
+// searchTerms splits free-text search input into the terms every result
+// must contain. Query-syntax characters separate terms rather than being
+// dropped from them, so "my-file" searches for "my" and "file", which is
+// also how the FTS5 tokenizer splits a stored "my-file"; input made of
+// syntax alone yields no terms.
+func searchTerms(query string) []string {
+	return strings.Fields(searchSyntax.Replace(query))
+}
+
+// sanitizeFTSQuery turns search terms into a safe SQLite FTS5 query
+// expression. The value bound to `pastes_fts MATCH ?` is parsed by the FTS5
+// query parser, where unbalanced syntax aborts the statement (an HTTP 500)
+// and column filters, prefixes or NEAR change its meaning. Each term is
+// wrapped as a double-quoted string phrase, inside which nothing is syntax
+// (searchTerms leaves no quotes; doubling them is defensive), and the
+// phrases are joined with spaces, which FTS5 treats as an implicit AND.
+func sanitizeFTSQuery(terms []string) string {
+	phrases := make([]string, len(terms))
+	for i, term := range terms {
+		phrases[i] = `"` + strings.ReplaceAll(term, `"`, `""`) + `"`
+	}
+	return strings.Join(phrases, " ")
+}
+
+// likeTermsCond requires every term as a substring of the name or, when
+// contentExpr is set, of the content. User text is never bound raw into a
+// LIKE pattern: %, _ and the escape character are escaped (see
+// util.EscapeLike), so input such as "%%" cannot match every row.
+func likeTermsCond(terms []string, contentExpr string) (string, []interface{}) {
+	conds := make([]string, 0, len(terms))
+	args := make([]interface{}, 0, 2*len(terms))
+	for _, term := range terms {
+		pattern := "%" + util.EscapeLike(term) + "%"
+		if contentExpr == "" {
+			conds = append(conds, "name LIKE ? "+util.LikeEscape)
+			args = append(args, pattern)
+			continue
+		}
+		conds = append(conds, "(name LIKE ? "+util.LikeEscape+" OR "+contentExpr+" LIKE ? "+util.LikeEscape+")")
+		args = append(args, pattern, pattern)
+	}
+	return strings.Join(conds, " AND "), args
+}
+
+func (p *paste) Search(ctx context.Context, query string, page int64, results int64, scope string, labels []string, team string) (params.PasteListResult, error) {
 	user, err := p.getUserFromContext(ctx)
 	if err != nil {
 		return params.PasteListResult{}, errors.Wrap(err, "fetching user from DB")
@@ -437,58 +806,63 @@ func (p *paste) Search(ctx context.Context, query string, page int64, results in
 	now := time.Now()
 	startFrom := (page - 1) * results
 
-	// Build full-text search query based on database backend
-	var q *gorm.DB
-	searchPattern := "%" + query + "%"
+	scopeCond, scopeArgs := p.scopeClause(user, scope)
 
+	terms := searchTerms(query)
+	if len(terms) == 0 {
+		// Input consisted solely of query syntax: no term can match it.
+		return params.PasteListResult{Pastes: []params.Paste{}, TotalPages: 1, Page: 1}, nil
+	}
+
+	var q *gorm.DB
 	switch p.dbBackend {
 	case config.MySQLBackend:
-		// MySQL: Try to use FULLTEXT search if index exists, fallback to LIKE
-		// Check if FULLTEXT index exists
-		var indexCount int64
-		p.conn.Raw(`
-			SELECT COUNT(*)
-			FROM information_schema.STATISTICS
-			WHERE table_schema = DATABASE()
-			AND table_name = 'pastes'
-			AND index_name = 'idx_pastes_fulltext'
-		`).Scan(&indexCount)
-
-		if indexCount > 0 {
-			// Use FULLTEXT search with MATCH...AGAINST
-			// IN BOOLEAN MODE allows for more flexible searching
-			q = p.conn.Select(
-				"id, paste_id, language, name, description, metadata, owner_id as owner, created_at, expires, public, substr(`data`, 1, 512) as data",
-			).Where(
-				"owner_id = ? AND MATCH(name, `data`) AGAINST(? IN BOOLEAN MODE) AND (expires IS NULL OR expires >= ?)",
-				user.ID, query, now,
-			).Order("id desc")
-		} else {
-			// Fallback to LIKE search
-			q = p.conn.Select(
-				"id, paste_id, language, name, description, metadata, owner_id as owner, created_at, expires, public, substr(`data`, 1, 512) as data",
-			).Where(
-				"owner_id = ? AND (name LIKE ? OR `data` LIKE ?) AND (expires IS NULL OR expires >= ?)",
-				user.ID, searchPattern, searchPattern, now,
-			).Order("id desc")
-		}
+		// MySQL cannot put the longblob data column in a FULLTEXT index, so
+		// every term is matched as a substring of the name or the content
+		// (ANDed, like the FTS5 phrases below). The content is converted to
+		// text so that, like the name, it matches regardless of case.
+		termCond, termArgs := likeTermsCond(terms, "CONVERT(`data` USING utf8mb4)")
+		q = p.conn.Select(
+			"id, paste_id, language, name, description, metadata, owner_id, team_id, created_at, expires, public, max_accesses, access_count, substr(`data`, 1, 512) as data",
+		).Where(
+			scopeCond+" AND "+termCond+" AND (expires IS NULL OR expires >= ?)",
+			append(append(append([]interface{}{}, scopeArgs...), termArgs...), now)...,
+		).Order("id desc")
 
 	case config.SQLiteBackend:
-		// SQLite: Use FTS5 for full-text search
-		// Join with FTS table and use MATCH for efficient full-text search
+		// SQLite: Use FTS5 for full-text search.
+		// Join with FTS table and use MATCH for efficient full-text search.
+		// The bound value is an FTS5 *query expression*, built from the
+		// sanitized terms (see sanitizeFTSQuery); the scope clause still
+		// ANDs visibility on top of the text match.
 		q = p.conn.Table("pastes").
 			Select(
-				"pastes.id, pastes.paste_id, pastes.language, pastes.name, pastes.description, pastes.metadata, pastes.owner_id as owner, pastes.created_at, pastes.expires, pastes.public, substr(pastes.`data`, 1, 512) as data",
+				"pastes.id, pastes.paste_id, pastes.language, pastes.name, pastes.description, pastes.metadata, pastes.owner_id, pastes.team_id, pastes.created_at, pastes.expires, pastes.public, pastes.max_accesses, pastes.access_count, substr(pastes.`data`, 1, 512) as data",
 			).
 			Joins("INNER JOIN pastes_fts ON pastes.id = pastes_fts.rowid").
-			Where("pastes_fts MATCH ? AND pastes.owner_id = ? AND (pastes.expires IS NULL OR pastes.expires >= ?)", query, user.ID, now).
+			Where("pastes_fts MATCH ? AND "+scopeCond+" AND (pastes.expires IS NULL OR pastes.expires >= ?)", append([]interface{}{sanitizeFTSQuery(terms)}, append(scopeArgs, now)...)...).
 			Order("pastes.id desc")
 
 	default:
 		// Default fallback: search only in name
+		termCond, termArgs := likeTermsCond(terms, "")
 		q = p.conn.Select(
-			"id, paste_id, language, name, description, metadata, owner_id as owner, created_at, expires, public, substr(`data`, 1, 512) as data",
-		).Where("owner_id = ? and name LIKE ? and (expires is NULL or expires >= ?)", user.ID, searchPattern, now).Order("id desc")
+			"id, paste_id, language, name, description, metadata, owner_id, team_id, created_at, expires, public, max_accesses, access_count, substr(`data`, 1, 512) as data",
+		).Where(
+			scopeCond+" AND "+termCond+" AND (expires IS NULL OR expires >= ?)",
+			append(append(append([]interface{}{}, scopeArgs...), termArgs...), now)...,
+		).Order("id desc")
+	}
+
+	cleanLabels, err := dedupeLabels(labels)
+	if err != nil {
+		return params.PasteListResult{}, errors.Wrap(err, "validating label filter")
+	}
+	if labelCond, labelArgs := p.labelFilter(user, cleanLabels); labelCond != "" {
+		q = q.Where(labelCond, labelArgs...)
+	}
+	if teamCond, teamArgs := p.teamFilter(team); teamCond != "" {
+		q = q.Where(teamCond, teamArgs...)
 	}
 
 	cntQ := q.Model(&models.Paste{}).Count(&cnt)
@@ -496,7 +870,7 @@ func (p *paste) Search(ctx context.Context, query string, page int64, results in
 		return params.PasteListResult{}, errors.Wrap(cntQ.Error, "counting results")
 	}
 
-	resQ := q.Offset(int(startFrom)).Limit(int(results)).Find(&pasteResults)
+	resQ := q.Preload("Owner").Preload("Team").Preload("Labels").Offset(int(startFrom)).Limit(int(results)).Find(&pasteResults)
 	if resQ.Error != nil {
 		if errors.Is(resQ.Error, gorm.ErrRecordNotFound) {
 			return params.PasteListResult{}, gErrors.ErrNotFound
@@ -506,7 +880,7 @@ func (p *paste) Search(ctx context.Context, query string, page int64, results in
 
 	asParams := make([]params.Paste, len(pasteResults))
 	for idx, val := range pasteResults {
-		asParams[idx] = p.sqlToCommonPaste(val, true)
+		asParams[idx] = p.sqlToCommonPaste(val, true, user.ID)
 	}
 
 	totalPages := int64(math.Ceil(float64(cnt) / float64(results)))
@@ -525,21 +899,35 @@ func (p *paste) Search(ctx context.Context, query string, page int64, results in
 }
 
 func (p *paste) Delete(ctx context.Context, pasteID string) error {
-	pst, err := p.get(ctx, pasteID)
+	user, err := p.getUserFromContext(ctx)
+	if err != nil {
+		return errors.Wrap(err, "fetching user")
+	}
+	pst, err := p.loadPaste(pasteID)
 	if err != nil {
 		return errors.Wrap(err, "fetching paste")
 	}
-	if pst.PasteID == "" {
+	if !p.canManage(pst, user) {
+		// Post-load canManage denial: answered with the 404 sentinel so an
+		// existing but foreign paste is indistinguishable from a missing one.
+		return gErrors.ErrNotFound
+	}
+	err = p.conn.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&pst).Association("Users").Clear(); err != nil {
+			return errors.Wrap(err, "clearing paste shares")
+		}
+		if err := tx.Model(&pst).Association("Labels").Clear(); err != nil {
+			return errors.Wrap(err, "clearing paste labels")
+		}
+		if err := tx.Unscoped().Delete(&pst).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return errors.Wrap(err, "deleting paste")
+		}
 		return nil
-	}
-	q := p.conn.Delete(&pst)
-	if q.Error != nil && !errors.Is(q.Error, gorm.ErrRecordNotFound) {
-		return errors.Wrap(q.Error, "deleting paste")
-	}
-	return nil
+	})
+	return err
 }
 
-func (p *paste) List(ctx context.Context, page int64, results int64) (paste params.PasteListResult, err error) {
+func (p *paste) List(ctx context.Context, page int64, results int64, scope string, labels []string, team string) (paste params.PasteListResult, err error) {
 	user, err := p.getUserFromContext(ctx)
 	if err != nil {
 		return params.PasteListResult{}, errors.Wrap(err, "fetching user from DB")
@@ -555,17 +943,27 @@ func (p *paste) List(ctx context.Context, page int64, results int64) (paste para
 	now := time.Now()
 	startFrom := (page - 1) * results
 
+	scopeCond, scopeArgs := p.scopeClause(user, scope)
+	teamCond, teamArgs := p.teamFilter(team)
+	cleanLabels, err := dedupeLabels(labels)
+	if err != nil {
+		return params.PasteListResult{}, errors.Wrap(err, "validating label filter")
+	}
+	labelCond, labelArgs := p.labelFilter(user, cleanLabels)
+
 	// List will return only a small preview of the paste data (first 512 bytes).
+	cond := mergeConds(scopeCond, teamCond, labelCond)
+	args := append(append(append([]interface{}{}, scopeArgs...), teamArgs...), labelArgs...)
 	q := p.conn.Select(
-		"id, paste_id, language, name, description, metadata, owner_id as owner, created_at, expires, public, substr(`data`, 1, 512) as data",
-	).Where("owner_id = ? and (expires is NULL or expires >= ?)", user.ID, now).Order("id desc")
+		"id, paste_id, language, name, description, metadata, owner_id, team_id, created_at, expires, public, max_accesses, access_count, substr(`data`, 1, 512) as data",
+	).Where(cond+" and (expires is NULL or expires >= ?)", append(args, now)...).Order("id desc")
 
 	cntQ := q.Model(&models.Paste{}).Count(&cnt)
 	if cntQ.Error != nil {
 		return params.PasteListResult{}, errors.Wrap(cntQ.Error, "counting results")
 	}
 
-	resQ := q.Offset(int(startFrom)).Limit(int(results)).Find(&pasteResults)
+	resQ := q.Preload("Owner").Preload("Team").Preload("Labels").Offset(int(startFrom)).Limit(int(results)).Find(&pasteResults)
 	if resQ.Error != nil {
 		if errors.Is(resQ.Error, gorm.ErrRecordNotFound) {
 			return params.PasteListResult{}, gErrors.ErrNotFound
@@ -575,7 +973,7 @@ func (p *paste) List(ctx context.Context, page int64, results int64) (paste para
 
 	asParams := make([]params.Paste, len(pasteResults))
 	for idx, val := range pasteResults {
-		asParams[idx] = p.sqlToCommonPaste(val, true)
+		asParams[idx] = p.sqlToCommonPaste(val, true, user.ID)
 	}
 
 	totalPages := int64(math.Ceil(float64(cnt) / float64(results)))
@@ -594,40 +992,69 @@ func (p *paste) List(ctx context.Context, page int64, results int64) (paste para
 }
 
 func (p *paste) ShareWithUser(ctx context.Context, pasteID string, userID string) (params.TeamMember, error) {
-	ctxUserID := auth.UserID(ctx)
+	ctxUser, err := p.getUserFromContext(ctx)
+	if err != nil {
+		return params.TeamMember{}, errors.Wrap(err, "fetching user")
+	}
 
-	pst, err := p.get(ctx, pasteID)
+	pst, err := p.loadPaste(pasteID)
 	if err != nil {
 		return params.TeamMember{}, errors.Wrap(err, "fetching paste")
 	}
-	if pst.Owner.ID != ctxUserID {
-		return params.TeamMember{}, errors.Wrap(gErrors.ErrUnauthorized, "sharing foreign paste")
+	if !p.canAccess(pst, ctxUser) {
+		return params.TeamMember{}, gErrors.ErrNotFound
+	}
+	if pst.OwnerID != ctxUser.ID {
+		// Post-load denial on the sharing path: 404, matching the uniform
+		// "foreign paste" answer used by unshare and list-shares.
+		return params.TeamMember{}, errors.Wrap(gErrors.ErrNotFound, "sharing foreign paste")
 	}
 
-	if pst.Team.ID != 0 {
-		return params.TeamMember{}, errors.Wrap(gErrors.ErrBadRequest, "sharing team paste")
+	if pst.TeamID != nil {
+		return params.TeamMember{}, errors.Wrap(gErrors.ErrBadRequest, "team pastes are shared with the whole team")
 	}
 
 	targetUser, err := p.getUserByUsernameOrEmail(userID)
 	if err != nil {
 		return params.TeamMember{}, errors.Wrap(err, "finding user")
 	}
+	if targetUser.ID == pst.OwnerID {
+		return params.TeamMember{}, gErrors.NewBadRequestError("cannot share a paste with its owner")
+	}
 
-	if err := p.conn.Model(&pst).Association("Users").Append(&targetUser); err != nil {
+	// Insert the join row alone: appending through the association would
+	// also upsert the target's users row, re-creating an account deleted
+	// in the meantime.
+	share := pasteShare{PasteID: pst.ID, UsersID: targetUser.ID}
+	if err := p.conn.Clauses(clause.OnConflict{DoNothing: true}).Create(&share).Error; err != nil {
 		return params.TeamMember{}, errors.Wrap(err, "sharing with user")
 	}
 	return sqlUserToTeamMember(targetUser), nil
 }
 
-func (p *paste) UnshareWithUser(ctx context.Context, pasteID string, userID string) error {
-	ctxUserID := auth.UserID(ctx)
+// pasteShare is a row of the paste_users join table behind Paste.Users.
+type pasteShare struct {
+	PasteID uint `gorm:"column:paste_id;primaryKey"`
+	UsersID uint `gorm:"column:users_id;primaryKey"`
+}
 
-	pst, err := p.get(ctx, pasteID)
+// TableName pins the table name to the one used by the many2many association.
+func (pasteShare) TableName() string { return "paste_users" }
+
+func (p *paste) UnshareWithUser(ctx context.Context, pasteID string, userID string) error {
+	ctxUser, err := p.getUserFromContext(ctx)
+	if err != nil {
+		return errors.Wrap(err, "fetching user")
+	}
+
+	pst, err := p.loadPaste(pasteID)
 	if err != nil {
 		return errors.Wrap(err, "fetching paste")
 	}
-	if pst.Owner.ID != ctxUserID {
-		return errors.Wrap(gErrors.ErrUnauthorized, "unsharing foreign paste")
+	if pst.OwnerID != ctxUser.ID {
+		// Post-load denial: this check runs before any canAccess gate, so a
+		// 401 here was a direct paste-ID existence oracle. Deny with 404.
+		return errors.Wrap(gErrors.ErrNotFound, "unsharing foreign paste")
 	}
 
 	targetUser, err := p.getUserByUsernameOrEmail(userID)
@@ -645,14 +1072,18 @@ func (p *paste) UnshareWithUser(ctx context.Context, pasteID string, userID stri
 }
 
 func (p *paste) ListShares(ctx context.Context, pasteID string) (params.PasteShareListResponse, error) {
-	ctxUserID := auth.UserID(ctx)
+	ctxUser, err := p.getUserFromContext(ctx)
+	if err != nil {
+		return params.PasteShareListResponse{}, errors.Wrap(err, "fetching user")
+	}
 
-	pst, err := p.get(ctx, pasteID)
+	pst, err := p.loadPaste(pasteID)
 	if err != nil {
 		return params.PasteShareListResponse{}, errors.Wrap(err, "fetching paste")
 	}
-	if pst.Owner.ID != ctxUserID {
-		return params.PasteShareListResponse{}, errors.Wrap(gErrors.ErrUnauthorized, "listing shares of foreign paste")
+	if !p.canManage(pst, ctxUser) {
+		// Post-load canManage denial: answered with the 404 sentinel.
+		return params.PasteShareListResponse{}, errors.Wrap(gErrors.ErrNotFound, "listing shares of foreign paste")
 	}
 
 	var shares []models.Users
@@ -672,29 +1103,209 @@ func (p *paste) ListShares(ctx context.Context, pasteID string) (params.PasteSha
 	}, nil
 }
 
-func (p *paste) UpdatePaste(ctx context.Context, pasteID string, updateParams params.UpdatePasteParams) (params.Paste, error) {
-	if err := updateParams.Validate(); err != nil {
-		return params.Paste{}, err
+// UpdatePaste applies the fields set in update, leaving the others untouched.
+func (p *paste) UpdatePaste(ctx context.Context, pasteID string, update params.UpdatePasteParams) (params.Paste, error) {
+	if err := update.Validate(); err != nil {
+		return params.Paste{}, errors.Wrap(err, "validating update")
 	}
-	pst, err := p.get(ctx, pasteID)
+	user, err := p.getUserFromContext(ctx)
+	if err != nil {
+		return params.Paste{}, errors.Wrap(err, "fetching user")
+	}
+	pst, err := p.loadPaste(pasteID)
 	if err != nil {
 		return params.Paste{}, errors.Wrap(err, "fetching paste")
 	}
-	if updateParams.Public != nil {
-		pst.Public = *updateParams.Public
+	if !p.canManage(pst, user) {
+		// Post-load canManage denial: answered with the 404 sentinel.
+		return params.Paste{}, gErrors.ErrNotFound
 	}
-	if updateParams.Language != nil {
-		pst.Language = *updateParams.Language
+
+	columns := map[string]interface{}{}
+	if update.Public != nil {
+		if pst.TeamID != nil && *update.Public {
+			return params.Paste{}, gErrors.NewBadRequestError("team pastes cannot be made public")
+		}
+		pst.Public = *update.Public
+		columns["public"] = pst.Public
 	}
-	if updateParams.ClearExpiration {
-		pst.Expires = nil
-	} else if updateParams.Expires != nil {
-		exp := *updateParams.Expires
-		pst.Expires = &exp
+	if update.Language != nil {
+		pst.Language = *update.Language
+		columns["language"] = pst.Language
 	}
-	q := p.conn.Save(&pst)
-	if q.Error != nil {
-		return params.Paste{}, errors.Wrap(q.Error, "saving paste to DB")
+	if update.Expires != nil || update.ClearExpiration {
+		// Validate made the two exclusive: Expires is nil when clearing.
+		pst.Expires = update.Expires
+		columns["expires"] = pst.Expires
 	}
-	return p.sqlToCommonPaste(pst, true), nil
+	// A targeted update, not Save: Save would write back every column of the
+	// copy loaded above (undoing a concurrent access-count increment) and
+	// re-insert the preloaded share and label join rows.
+	if err := p.conn.Model(&models.Paste{}).Where("id = ?", pst.ID).Updates(columns).Error; err != nil {
+		return params.Paste{}, errors.Wrap(err, "saving paste to DB")
+	}
+	return p.sqlToCommonPaste(pst, false, user.ID), nil
+}
+
+// TransferOwnership transfers a paste to another user. Team pastes can only be
+// transferred within the team.
+func (p *paste) TransferOwnership(ctx context.Context, pasteID string, userID string) (params.Paste, error) {
+	user, err := p.getUserFromContext(ctx)
+	if err != nil {
+		return params.Paste{}, errors.Wrap(err, "fetching user")
+	}
+	pst, err := p.loadPaste(pasteID)
+	if err != nil {
+		return params.Paste{}, errors.Wrap(err, "fetching paste")
+	}
+	if !p.canManage(pst, user) {
+		// Post-load canManage denial: answered with the 404 sentinel.
+		return params.Paste{}, gErrors.ErrNotFound
+	}
+
+	targetUser, err := p.getUserByUsernameOrEmail(userID)
+	if err != nil {
+		return params.Paste{}, errors.Wrap(err, "finding target user")
+	}
+	if targetUser.ID == pst.OwnerID {
+		return params.Paste{}, gErrors.NewBadRequestError("paste is already owned by this user")
+	}
+	if pst.TeamID != nil && !p.teamMgr.canShareToTeam(pst.Team, targetUser) {
+		// Viewers are read-only members: they cannot author team pastes,
+		// so they cannot be handed one either.
+		return params.Paste{}, gErrors.NewBadRequestError("team pastes can only be transferred to team members who can create pastes")
+	}
+
+	err = p.conn.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&models.Paste{}).Where("id = ?", pst.ID).Update("owner_id", targetUser.ID).Error; err != nil {
+			return errors.Wrap(err, "saving paste to DB")
+		}
+		if pst.TeamID != nil {
+			return nil
+		}
+		// Personal labels belong to the previous owner's vocabulary: they
+		// would show up (names and all) on the new owner's copy, and keep
+		// matching the previous owner's label filters.
+		if err := tx.Exec(
+			"DELETE FROM paste_labels WHERE paste_id = ? AND label_id IN (SELECT id FROM labels WHERE team_id IS NULL)",
+			pst.ID).Error; err != nil {
+			return errors.Wrap(err, "dropping previous owner's labels")
+		}
+		// The new owner no longer needs a share of their own paste.
+		if err := tx.Exec("DELETE FROM paste_users WHERE paste_id = ? AND users_id = ?", pst.ID, targetUser.ID).Error; err != nil {
+			return errors.Wrap(err, "dropping new owner's share")
+		}
+		return nil
+	})
+	if err != nil {
+		return params.Paste{}, err
+	}
+
+	pst.OwnerID = targetUser.ID
+	pst.Owner = targetUser
+	if pst.TeamID == nil {
+		pst.Labels = nil
+	}
+	return p.sqlToCommonPaste(pst, false, user.ID), nil
+}
+
+// SetLabels replaces the labels attached to a paste. Personal pastes accept
+// the owner's personal labels; team pastes accept labels of the paste's
+// team. Labels are created on first use.
+func (p *paste) SetLabels(ctx context.Context, pasteID string, names []string) (params.Paste, error) {
+	user, err := p.getUserFromContext(ctx)
+	if err != nil {
+		return params.Paste{}, errors.Wrap(err, "fetching user")
+	}
+	pst, err := p.loadPaste(pasteID)
+	if err != nil {
+		return params.Paste{}, errors.Wrap(err, "fetching paste")
+	}
+	if !p.canManage(pst, user) {
+		// Post-load canManage denial: answered with the 404 sentinel.
+		return params.Paste{}, gErrors.ErrNotFound
+	}
+	clean, err := dedupeLabels(names)
+	if err != nil {
+		return params.Paste{}, errors.Wrap(err, "validating labels")
+	}
+
+	labelOwnerID, labelTeamID := user.ID, uint(0)
+	if pst.TeamID != nil {
+		labelOwnerID, labelTeamID = 0, *pst.TeamID
+	}
+	if err := p.conn.Transaction(func(tx *gorm.DB) error {
+		resolved, err := resolveOrCreateLabels(tx, clean, labelOwnerID, labelTeamID)
+		if err != nil {
+			return err
+		}
+		return tx.Model(&pst).Association("Labels").Replace(resolved)
+	}); err != nil {
+		return params.Paste{}, errors.Wrap(err, "setting paste labels")
+	}
+	pst.Labels = nil
+	if err := p.conn.Model(&pst).Association("Labels").Find(&pst.Labels); err != nil {
+		return params.Paste{}, errors.Wrap(err, "reloading paste labels")
+	}
+	return p.sqlToCommonPaste(pst, false, user.ID), nil
+}
+
+// ListLabels returns the label vocabulary visible to the viewer: their own
+// personal labels and the labels of teams they belong to or own.
+func (p *paste) ListLabels(ctx context.Context) (params.LabelVocabulary, error) {
+	user, err := p.getUserFromContext(ctx)
+	if err != nil {
+		return params.LabelVocabulary{}, errors.Wrap(err, "fetching user")
+	}
+	out := params.LabelVocabulary{Personal: []string{}, Teams: []params.TeamLabelGroup{}, Colors: map[string]string{}}
+
+	var personal []models.Label
+	if err := p.conn.Where("owner_user_id = ? AND team_id IS NULL", user.ID).Order("name ASC").Find(&personal).Error; err != nil {
+		return params.LabelVocabulary{}, errors.Wrap(err, "fetching personal labels")
+	}
+	for _, l := range personal {
+		out.Personal = append(out.Personal, l.Name)
+		if l.Color != "" {
+			out.Colors[l.Name] = l.Color
+		}
+	}
+
+	teamIDs := p.viewerTeamIDs(user)
+	if len(teamIDs) == 0 {
+		return out, nil
+	}
+	var teams []models.Teams
+	if err := p.conn.Where("id IN ?", teamIDs).Order("name ASC").Find(&teams).Error; err != nil {
+		return params.LabelVocabulary{}, errors.Wrap(err, "fetching viewer teams")
+	}
+	teamNames := map[uint]string{}
+	for _, tm := range teams {
+		teamNames[tm.ID] = tm.Name
+	}
+	var teamLabels []models.Label
+	if err := p.conn.Where("team_id IN ?", teamIDs).Order("name ASC").Find(&teamLabels).Error; err != nil {
+		return params.LabelVocabulary{}, errors.Wrap(err, "fetching team labels")
+	}
+	grouped := map[string]*params.TeamLabelGroup{}
+	order := []string{}
+	for _, l := range teamLabels {
+		name := teamNames[*l.TeamID]
+		group, ok := grouped[name]
+		if !ok {
+			group = &params.TeamLabelGroup{Team: name, Labels: []string{}}
+			grouped[name] = group
+			order = append(order, name)
+		}
+		group.Labels = append(group.Labels, l.Name)
+		if l.Color != "" {
+			out.Colors[fmt.Sprintf("%s:%s", name, l.Name)] = l.Color
+			if _, exists := out.Colors[l.Name]; !exists {
+				out.Colors[l.Name] = l.Color
+			}
+		}
+	}
+	for _, name := range order {
+		out.Teams = append(out.Teams, *grouped[name])
+	}
+	return out, nil
 }
