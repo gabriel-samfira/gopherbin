@@ -11,6 +11,7 @@
 	import Input from '$lib/components/ui/Input.svelte';
 	import Spinner from '$lib/components/ui/Spinner.svelte';
 	import Modal from '$lib/components/ui/Modal.svelte';
+	import EditPasteModal from '$lib/components/paste/EditPasteModal.svelte';
 	import SharePasteModal from '$lib/components/paste/SharePasteModal.svelte';
 	import PastePreview from '$lib/components/paste/PastePreview.svelte';
 	import { timeAgo } from '$lib/utils/date';
@@ -27,6 +28,7 @@
 		Share2,
 		Globe,
 		Lock,
+		Pencil,
 		Trash2,
 		Search,
 		Tag,
@@ -41,6 +43,7 @@
 	let totalPages = 1;
 	let maxResults = 20;
 	let deletingPaste: Paste | null = null;
+	let editingPaste: Paste | null = null;
 	let sharingPaste: { id: string; name: string; owner: boolean; team: string } | null = null;
 	let copyTooltip: string | null = null;
 	let searchQuery = '';
@@ -237,6 +240,11 @@
 		} catch (err) {
 			error = formatApiError(err);
 		}
+	}
+
+	function initEdit(paste: Paste, event: Event) {
+		event.stopPropagation();
+		editingPaste = paste;
 	}
 
 	function initShare(paste: Paste, event: Event) {
@@ -455,6 +463,10 @@
 							</div>
 
 							{#if canManage(paste)}
+								<IconButton title="Edit paste" on:click={(e) => initEdit(paste, e)}>
+									<Pencil class="w-4 h-4" />
+								</IconButton>
+
 								<IconButton title="Edit labels" on:click={(e) => initEditLabels(paste, e)}>
 									<Tag class="w-4 h-4" />
 								</IconButton>
@@ -595,6 +607,19 @@
 		</div>
 	</div>
 </Modal>
+
+<!-- Edit Modal -->
+{#if editingPaste && $auth.token}
+	<EditPasteModal
+		paste={editingPaste}
+		token={$auth.token}
+		onClose={() => (editingPaste = null)}
+		onSaved={() => {
+			editingPaste = null;
+			loadPastes();
+		}}
+	/>
+{/if}
 
 <!-- Share Modal -->
 {#if sharingPaste && $auth.token}
