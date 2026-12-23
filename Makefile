@@ -19,7 +19,7 @@ help:
 	@echo "  make fmt-check    -> fail if any non-vendor Go file is unformatted"
 	@echo "  make tests        -> fmt-check + run all tests (requires SQLite FTS5)"
 	@echo "  make generate     -> regenerate swagger.yaml and the web UI API types"
-	@echo "                      (requires go-swagger v0.31.0 and Node.js)"
+	@echo "                      (requires go-swagger v0.33.1 and Node.js)"
 	@echo "  make build        -> build gopherbin with embedded web UI"
 	@echo "  make no-ui        -> build gopherbin without web UI"
 	@echo "  make with-ui      -> build gopherbin with embedded web UI (requires Node.js)"
