@@ -105,7 +105,7 @@ jobs:
         run: go test -mod vendor -tags fts5,webui ./webui/
 
       - name: Install go-swagger
-        run: go install github.com/go-swagger/go-swagger/cmd/swagger@v0.31.0
+        run: go install github.com/go-swagger/go-swagger/cmd/swagger@v0.33.1
 
       - name: Check generated API spec and types are current
         working-directory: .
